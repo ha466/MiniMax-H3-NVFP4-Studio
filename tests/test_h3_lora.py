@@ -317,6 +317,51 @@ def test_overflow_does_not_leave_a_valid_adapter_state(configured):
     assert model._lora_state["valid"] and torch.isfinite(model.left).all()
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), -float("inf")])
+def test_merge_rejects_both_infinity_signs_and_nan_without_mutating_base(configured, dtype, bad_value):
+    model = TinyTransformer(dtype)
+    pristine = {key: param.detach().clone() for key, param in model.named_parameters()}
+    h3_lora.apply_lora(model)
+    broken = adapter("nonfinite", ["left"])
+    _, a, b = broken["entries"][0]
+    # Leave other columns finite: checking only the maximum would incorrectly accept -Inf here.
+    a[0, 0] = bad_value
+    with pytest.raises(ValueError, match="overflow"):
+        h3_lora.set_active(model, "off", custom_adapters=[broken])
+    assert not model._lora_state["valid"]
+    for key, original in model._lora_state["base_weights"].items():
+        assert torch.equal(original, pristine[key])
+    h3_lora.set_active(model, "off", custom_adapters=[])
+    assert model._lora_state["valid"]
+    assert all(torch.equal(param, pristine[key]) for key, param in model.named_parameters())
+
+
+def test_merge_reports_start_periodic_progress_and_completion(configured, monkeypatch, capsys):
+    model = TinyTransformer()
+    h3_lora.apply_lora(model)
+    capsys.readouterr()
+    times = iter([0, 61, 70, 71])
+    monkeypatch.setattr(h3_lora.time, "perf_counter", lambda: next(times))
+    h3_lora.set_active(model, "lightx")
+    output = capsys.readouterr().out
+    assert "merge started: Turbo `lightx`" in output
+    assert "merge progress: 1/2 target weights in 61s" in output
+    assert output.count("merge progress:") == 1
+    assert "merge completed: 2/2 target weights in 71.0s" in output
+
+
+def test_failed_merge_reports_interrupted_progress(configured, capsys):
+    model = TinyTransformer()
+    h3_lora.apply_lora(model)
+    capsys.readouterr()
+    model.to(dtype=torch.float32)
+    with pytest.raises(ValueError, match="dtype"):
+        h3_lora.set_active(model, "off")
+    output = capsys.readouterr().out
+    assert "merge started:" in output and "merge interrupted: 0/1 target weights" in output
+
+
 def test_bad_ordinary_stack_does_not_modify_current_stack_or_weights(configured):
     model = TinyTransformer()
     h3_lora.apply_lora(model)

@@ -160,28 +160,46 @@ def _capture_originals(params, targets):
 @torch.no_grad()
 def _write_from_originals(state, params, name, targets):
     specs = ([state["sets"][name]] if name != "off" else []) + state.get("pending_custom", state.get("custom", []))
-    for key in sorted(targets):
-        param, base = params[key], state["base_weights"][key]
-        if tuple(param.shape) != tuple(base.shape) or param.dtype != base.dtype:
-            raise ValueError(f"LoRA target `{key}` changed shape or dtype after initialization")
-        updates = [(spec["updates"][key], spec["scale"] * spec.get("target_scales", {}).get(key, 1.0))
-                   for spec in specs if key in spec["updates"] and spec["scale"] != 0]
-        if not updates:
-            param.copy_(base)
-            continue
-        prepared = [(a.to(device="cpu", dtype=torch.float32), b, scale) for (a, b), scale in updates]
-        # Bound temporary FP32 memory to a few rows, rather than allocating a full dense delta.
-        for start in range(0, base.shape[0], _ROWS_PER_CHUNK):
-            stop = start + _ROWS_PER_CHUNK
-            # Accumulate every adapter in FP32, then round just once to the live weight dtype.
-            merged = base[start:stop].float().clone()
-            for a32, b, scale in prepared:
-                delta = b[start:stop].to(device="cpu", dtype=torch.float32) @ a32
-                merged = merged + delta * scale
-            rounded = merged.to(dtype=param.dtype)
-            if not torch.isfinite(rounded).all():
-                raise ValueError(f"LoRA merge overflow for `{key}`; check the adapter weights, alpha and strength")
-            param[start:stop].copy_(rounded)
+    ordered = sorted(targets)
+    started = last_report = time.perf_counter()
+    completed = 0
+    print(f"[lora] merge started: Turbo `{name}`, {len(specs) - int(name != 'off')} ordinary adapters, "
+          f"{len(ordered)} target weights", flush=True)
+    try:
+        for key in ordered:
+            param, base = params[key], state["base_weights"][key]
+            if tuple(param.shape) != tuple(base.shape) or param.dtype != base.dtype:
+                raise ValueError(f"LoRA target `{key}` changed shape or dtype after initialization")
+            updates = [(spec["updates"][key], spec["scale"] * spec.get("target_scales", {}).get(key, 1.0))
+                       for spec in specs if key in spec["updates"] and spec["scale"] != 0]
+            if not updates:
+                param.copy_(base)
+            else:
+                prepared = [(a.to(device="cpu", dtype=torch.float32), b, scale) for (a, b), scale in updates]
+                # Bound temporary FP32 memory to a few rows, rather than allocating a full dense delta.
+                for start in range(0, base.shape[0], _ROWS_PER_CHUNK):
+                    stop = start + _ROWS_PER_CHUNK
+                    # Every addition is out-of-place: even an FP32 base can be read without cloning or mutation.
+                    merged = base[start:stop].float()
+                    for a32, b, scale in prepared:
+                        delta = b[start:stop].to(device="cpu", dtype=torch.float32) @ a32
+                        merged = merged + delta * scale
+                    rounded = merged.to(dtype=param.dtype)
+                    # A single reduction propagates NaN and catches both infinity signs, avoiding a full
+                    # elementwise finite mask and its multiple scans over tens of GiB of BF16 weights.
+                    minimum, maximum = torch.aminmax(rounded)
+                    if not (torch.isfinite(minimum) & torch.isfinite(maximum)):
+                        raise ValueError(f"LoRA merge overflow for `{key}`; check the adapter weights, alpha and strength")
+                    param[start:stop].copy_(rounded)
+            completed += 1
+            now = time.perf_counter()
+            if now - last_report >= 60 and completed < len(ordered):
+                print(f"[lora] merge progress: {completed}/{len(ordered)} target weights in {now - started:.0f}s", flush=True)
+                last_report = now
+    finally:
+        outcome = "completed" if completed == len(ordered) else "interrupted"
+        print(f"[lora] merge {outcome}: {completed}/{len(ordered)} target weights "
+              f"in {time.perf_counter() - started:.1f}s", flush=True)
 
 
 def available() -> list[str]:
