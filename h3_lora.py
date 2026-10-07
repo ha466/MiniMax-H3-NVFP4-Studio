@@ -45,6 +45,7 @@ LARRY_STRENGTH = float(os.environ.get("H3_LORA_STRENGTH", "1.0"))
 LARRY_V4_STRENGTH = float(os.environ.get("H3_LORA_V4_STRENGTH", "1.0"))
 DEFAULT_LORA = os.environ.get("H3_LORA_DEFAULT", "larry_v4")
 _ROWS_PER_CHUNK = 512
+_CUDA_BASE_STAGE_BYTES = 256 * 1024**2
 
 
 def _larry_targets(name: str, b: torch.Tensor, inner_dim: int) -> list[tuple[str, torch.Tensor]]:
@@ -159,39 +160,62 @@ def _capture_originals(params, targets):
 
 
 @torch.no_grad()
-def _merge_weight(param, base, updates, key):
-    """Merge a single weight on its live device, retaining only row chunks of the immutable CPU base."""
+def _merge_weight_cuda(param, base, updates, key):
+    """Upload each factor once and a bounded native-dtype base stage; keep FP32 computation row-chunked."""
     device = param.device
-    on_cuda = device.type == "cuda"
-    if not updates:
-        param.copy_(base, non_blocking=on_cuda)
-        return
-    prepared = [(a.to(device=device, dtype=torch.float32, non_blocking=on_cuda), b, scale)
+    row_bytes = base.shape[1] * base.element_size()
+    if row_bytes > _CUDA_BASE_STAGE_BYTES:
+        raise ValueError(f"LoRA target `{key}` has a row larger than the CUDA staging budget")
+    rows_per_stage = max(1, _CUDA_BASE_STAGE_BYTES // max(1, row_bytes))
+    prepared = [(a.to(device=device, dtype=torch.float32, non_blocking=True),
+                 b.to(device=device, dtype=torch.float32, non_blocking=True), scale)
                 for (a, b), scale in updates]
-    # Keep finite validation on-device until this target is finished. Synchronizing every row chunk would
-    # serialize its upload, matmul and copy, undoing the benefit of doing the work on CUDA.
-    finite = torch.ones((), device=device, dtype=torch.bool) if on_cuda else None
+    finite = torch.ones((), device=device, dtype=torch.bool)
+    for stage_start in range(0, base.shape[0], rows_per_stage):
+        stage_stop = min(stage_start + rows_per_stage, base.shape[0])
+        # Transfer the source dtype unchanged, amortizing pageable-memory staging and driver overhead over
+        # a larger contiguous copy. Cold mmap reads are still required and may dominate the first switch.
+        base_stage = base[stage_start:stage_stop].to(device=device, non_blocking=True)
+        for start in range(stage_start, stage_stop, _ROWS_PER_CHUNK):
+            stop = min(start + _ROWS_PER_CHUNK, stage_stop)
+            merged = base_stage[start - stage_start:stop - stage_start].float()
+            for a32, b32, scale in prepared:
+                delta = b32[start:stop] @ a32
+                merged = merged + delta * scale
+            rounded = merged.to(dtype=param.dtype)
+            minimum, maximum = torch.aminmax(rounded)
+            finite.logical_and_(torch.isfinite(minimum) & torch.isfinite(maximum))
+            param[start:stop].copy_(rounded, non_blocking=True)
+        # Release before allocating the next stage so two complete staging buffers are never live together.
+        del base_stage
+    # One host synchronization per target. The caller marks the state invalid before any writes, so an
+    # overflow here cannot lead to inference and the complete affected state is restored on retry.
+    if not finite:
+        raise ValueError(f"LoRA merge overflow for `{key}`; check the adapter weights, alpha and strength")
+
+
+@torch.no_grad()
+def _merge_weight(param, base, updates, key):
+    """Merge on the live device without caching a second complete copy of the model."""
+    if not updates:
+        param.copy_(base, non_blocking=param.device.type == "cuda")
+        return
+    if param.device.type == "cuda":
+        return _merge_weight_cuda(param, base, updates, key)
+    prepared = [(a.to(device=param.device, dtype=torch.float32), b, scale) for (a, b), scale in updates]
     for start in range(0, base.shape[0], _ROWS_PER_CHUNK):
         stop = start + _ROWS_PER_CHUNK
-        # CUDA receives at most one row chunk of base, never a second complete checkpoint. Every addition is
-        # out-of-place, so a CPU FP32 base may also be read without cloning or mutation.
-        merged = base[start:stop].to(device=device, dtype=torch.float32, non_blocking=on_cuda)
+        # Every addition is out-of-place, so an FP32 CPU base is never mutated through its alias.
+        merged = base[start:stop].to(device=param.device, dtype=torch.float32)
         for a32, b, scale in prepared:
-            b32 = b[start:stop].to(device=device, dtype=torch.float32, non_blocking=on_cuda)
+            b32 = b[start:stop].to(device=param.device, dtype=torch.float32)
             delta = b32 @ a32
             merged = merged + delta * scale
         rounded = merged.to(dtype=param.dtype)
         minimum, maximum = torch.aminmax(rounded)
-        chunk_finite = torch.isfinite(minimum) & torch.isfinite(maximum)
-        if on_cuda:
-            finite.logical_and_(chunk_finite)
-        elif not chunk_finite:
+        if not (torch.isfinite(minimum) & torch.isfinite(maximum)):
             raise ValueError(f"LoRA merge overflow for `{key}`; check the adapter weights, alpha and strength")
-        param[start:stop].copy_(rounded, non_blocking=on_cuda)
-    if on_cuda and not finite:
-        # The caller has already invalidated the model state. Any partially written target is rebuilt from
-        # immutable originals on retry, and inference cannot run after this failure.
-        raise ValueError(f"LoRA merge overflow for `{key}`; check the adapter weights, alpha and strength")
+        param[start:stop].copy_(rounded)
 
 
 @contextmanager
@@ -295,7 +319,7 @@ def apply_lora(transformer) -> str | None:
     return state["status"]
 
 
-_CUDA_MERGE_TRANSFER_BYTES_PER_SECOND = 0.75e9
+_CUDA_MERGE_TRANSFER_BYTES_PER_SECOND = 0.5e9
 _CUDA_MERGE_FLOPS_PER_SECOND = 0.5e12
 _CUDA_MERGE_FIXED_SECONDS = 15
 _CUDA_MERGE_SECONDS_PER_TARGET = 0.025

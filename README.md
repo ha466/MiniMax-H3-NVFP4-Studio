@@ -180,11 +180,14 @@ base model's weight footprint.
 SwiGLU gate/value reordering and the shared AdaLN layout. LightX uses native diffusers keys and its `alpha / rank`
 scale. Adapters are merged into the live parameters so AoTI can see them without runtime LoRA wrapper modules.
 
-When the live parameters are on CUDA, switching merges FP32 row chunks on that GPU. Only a chunk of the immutable
-CPU base and the low-rank factors are transferred, so no second full GPU checkpoint is allocated. CPU startup
+When the live parameters are on CUDA, switching merges 512-row FP32 chunks on that GPU. The immutable CPU base
+is staged in blocks of at most 256 MiB in its original dtype; each target's low-rank factors transfer once.
+This reduces small host-to-device copies without allocating a second full GPU checkpoint. CPU startup
 merges remain on CPU. CUDA merging temporarily disables autocast and TF32 and restores the caller's settings;
 turning all adapters off still restores the original bits. CPU and CUDA matrix products can differ slightly in
 rounding, while every switch on either path starts from the same immutable base. Logs identify the merge device.
+The first switch can still be substantially slower than later switches when the original CPU pages must be
+read back from storage. A warm-cache timing is not a guarantee for a newly started Space.
 
 Switches rebuild affected parameters from the immutable original base plus the selected Turbo delta and every
 ordinary adapter delta, accumulated in float32 and cast once to the parameter dtype. They never subtract a

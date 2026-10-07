@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 from contextlib import contextmanager
 import runpy
+import weakref
 import sys
 
 import pytest
@@ -262,7 +263,7 @@ def test_cuda_allowance_is_independent_of_cpu_startup_and_accounts_for_custom_wo
     baseline = h3_lora.switch_time_allowance(model, [], merge_device="cuda")
     one = h3_lora.switch_time_allowance(model, [spec], merge_device="cuda")
     two = h3_lora.switch_time_allowance(model, [spec, spec], merge_device="cuda")
-    assert 90 <= baseline < one < two <= 180
+    assert 140 <= baseline < one < two <= 260
     assert h3_lora.switch_time_allowance(model, [spec, spec], merge_device="cpu") > 1600
     model._lora_state["merge_seconds"] = 100000
     assert h3_lora.switch_time_allowance(model, [spec, spec], merge_device="cuda") == two
@@ -503,10 +504,11 @@ def test_cuda_merge_precision_and_autocast_are_restored_even_on_failure(monkeypa
         backend.fp32_precision = previous
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("bad_value", [None, float("nan"), float("inf"), -float("inf")])
-def test_cuda_dispatch_chunks_transfers_and_defers_finite_sync_with_mocked_device(monkeypatch, bad_value):
+def test_cuda_dispatch_chunks_transfers_and_defers_finite_sync_with_mocked_device(monkeypatch, bad_value, dtype):
     """Exercise CUDA dispatch with CPU-backed transfers; real CUDA coverage below is hardware-gated."""
-    original = torch.arange(21, dtype=torch.float32).reshape(7, 3).to(torch.bfloat16)
+    original = torch.arange(21, dtype=torch.float32).reshape(7, 3).to(dtype)
     base = original.clone()
     live = original.clone()
     pointer = live.data_ptr()
@@ -515,7 +517,8 @@ def test_cuda_dispatch_chunks_transfers_and_defers_finite_sync_with_mocked_devic
     if bad_value is not None:
         a[0, 0] = bad_value
     second_a, second_b = torch.ones_like(a), torch.ones_like(b)
-    transfers, boolean_reads = [], []
+    transfers, boolean_reads, stages, stage_peaks = [], [], [], []
+    base_storage = base.untyped_storage().data_ptr()
     tensor_to, tensor_bool, tensor_ones = torch.Tensor.to, torch.Tensor.__bool__, torch.ones
 
     class DeviceView:
@@ -525,11 +528,24 @@ def test_cuda_dispatch_chunks_transfers_and_defers_finite_sync_with_mocked_devic
         def __getitem__(self, item):
             return live[item]
 
+        def copy_(self, value, **kwargs):
+            return live.copy_(value, **kwargs)
+
     def to_cpu_for_test(tensor, *args, **kwargs):
+        is_base = False
         if kwargs.get("device") == torch.device("cuda"):
-            transfers.append((tuple(tensor.shape), kwargs.get("non_blocking")))
+            storage = tensor.untyped_storage().data_ptr()
+            is_base = storage == base_storage
+            transfers.append((tuple(tensor.shape), kwargs.get("non_blocking"), storage, kwargs.get("dtype")))
             kwargs["device"] = torch.device("cpu")
-        return tensor_to(tensor, *args, **kwargs)
+        result = tensor_to(tensor, *args, **kwargs)
+        if is_base:
+            # Simulate a separate device allocation and verify the old stage is released before the next.
+            assert not any(stage() is not None for stage in stages)
+            result = result.clone()
+            stages.append(weakref.ref(result))
+            stage_peaks.append(result.numel() * result.element_size())
+        return result
 
     def ones_on_cpu(*args, **kwargs):
         if kwargs.get("device") == torch.device("cuda"):
@@ -542,6 +558,7 @@ def test_cuda_dispatch_chunks_transfers_and_defers_finite_sync_with_mocked_devic
         return tensor_bool(tensor)
 
     monkeypatch.setattr(h3_lora, "_ROWS_PER_CHUNK", 2)
+    monkeypatch.setattr(h3_lora, "_CUDA_BASE_STAGE_BYTES", 3 * 3 * original.element_size())
     monkeypatch.setattr(torch.Tensor, "to", to_cpu_for_test)
     monkeypatch.setattr(torch.Tensor, "__bool__", record_bool)
     monkeypatch.setattr(torch, "ones", ones_on_cpu)
@@ -553,10 +570,28 @@ def test_cuda_dispatch_chunks_transfers_and_defers_finite_sync_with_mocked_devic
     else:
         with pytest.raises(ValueError, match="overflow"):
             h3_lora._merge_weight(DeviceView(), base, updates, "mock.weight")
-    assert boolean_reads == [True]  # Four chunks, one target-level host synchronization.
-    assert transfers and all(non_blocking for _, non_blocking in transfers)
-    assert all(shape[0] <= 2 for shape, _ in transfers)  # Never transfer the complete 7-row base.
+    assert boolean_reads == [True]  # Multiple stages/chunks, one target-level host synchronization.
+    assert transfers and all(non_blocking for _, non_blocking, _, _ in transfers)
+    base_transfers = [item for item in transfers if item[2] == base_storage]
+    assert [shape for shape, *_ in base_transfers] == [(3, 3), (3, 3), (1, 3)]
+    assert all(requested_dtype is None for _, _, _, requested_dtype in base_transfers)
+    assert max(stage_peaks) <= h3_lora._CUDA_BASE_STAGE_BYTES
+    assert not any(stage() is not None for stage in stages)
+    for factor in (a, b, second_a, second_b):
+        assert sum(storage == factor.untyped_storage().data_ptr() for _, _, storage, _ in transfers) == 1
     assert torch.equal(base, original) and live.data_ptr() == pointer
+    h3_lora._merge_weight(DeviceView(), base, [], "mock.weight")
+    assert torch.equal(live, original) and live.data_ptr() == pointer
+
+
+def test_cuda_staging_rejects_a_row_larger_than_its_bound_before_writing(monkeypatch):
+    monkeypatch.setattr(h3_lora, "_CUDA_BASE_STAGE_BYTES", 8)
+    base = torch.zeros(2, 4)
+    param = SimpleNamespace(device=torch.device("cuda"), dtype=torch.float32)
+    updates = [((torch.ones(1, 4), torch.ones(2, 1)), 1.0)]
+    with pytest.raises(ValueError, match="larger than the CUDA staging budget"):
+        h3_lora._merge_weight_cuda(param, base, updates, "too.wide")
+    assert torch.equal(base, torch.zeros_like(base))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a CUDA runtime and GPU")
