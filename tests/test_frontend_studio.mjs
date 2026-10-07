@@ -132,6 +132,7 @@ function inputFixture({ mode = "basic", legacy = false } = {}) {
     lora: "off",
   };
   const state = {
+    mode,
     cfg: { canvases: [saved.canvas], ...(legacy ? {} : { capabilities: {} }) },
     images: [],
     videos: [],
@@ -142,7 +143,7 @@ function inputFixture({ mode = "basic", legacy = false } = {}) {
     library: { handle_file: (file) => ({ mock_file: file }) },
   };
   const fields = { duration: { min: 2, max: 14 }, steps: { min: 2, max: 40 } };
-  const api = load(["generationInputs"], {
+  const api = load(["generationInputs", "firstFrameSizing"], {
     state,
     settings: () => saved,
     $: (id) => fields[id],
@@ -254,6 +255,8 @@ function samplingFixture(config = samplingConfig()) {
       "loraSpecs",
       "setMode",
       "applySettings",
+      "matchFirstFrameCanvas",
+      "closestCanvas",
     ],
     {
       state,
@@ -272,6 +275,8 @@ function samplingFixture(config = samplingConfig()) {
       updateSliders() {},
       updateLoraHint() {},
       persist() {},
+      refreshRunState() {},
+      toast() {},
     },
   );
   return { ...api, state, fields, media };
@@ -369,4 +374,124 @@ test("a deliberate sampling choice while loading is not overwritten when Turbo a
   fixture.applyStartupSampling();
   assert.equal(fixture.fields.lora.value, "off");
   assert.equal(fixture.fields.steps.value, 30);
+});
+
+const aspectCanvases = [
+  "960x544 · 16:9 fast", "1024x576 · 16:9 fast", "544x960 · 9:16 fast",
+  "768x768 · 1:1 full", "544x544 · 1:1 fast", "768x576 · 4:3 fast",
+  "576x768 · 3:4 fast", "1152x512 · 21:9 fast",
+];
+
+test("first-frame matching finds the nearest ratio and uses the smaller preset on ties", () => {
+  const { closestCanvas } = load(["closestCanvas"]);
+  for (const [w, h, expected] of [
+    [1920, 1080, aspectCanvases[1]], [1080, 1920, aspectCanvases[2]],
+    [2000, 2000, aspectCanvases[4]], [4000, 3000, aspectCanvases[5]],
+    [3000, 4000, aspectCanvases[6]], [2400, 1000, aspectCanvases[7]],
+    [6000, 4000, aspectCanvases[5]],
+  ]) assert.equal(closestCanvas(w, h, aspectCanvases), expected);
+  assert.equal(closestCanvas(0, 100, aspectCanvases), null);
+  assert.equal(closestCanvas(100, 100, ["Loading…", "0x100", "100x0"]), null);
+});
+
+function frameFixture() {
+  const state = { mode: "basic", cfg: { canvases: aspectCanvases }, busy: false,
+    first: { file: { name: "first.jpg" }, url: "blob:first", matchCanvasPending: true }, last: null };
+  const fields = { canvas: { value: aspectCanvases[0] } }, images = [], messages = [];
+  for (const key of ["first", "last"]) fields["dz-" + key] = {
+    querySelector: (selector) => selector === ".remove" ? {} : null,
+    querySelectorAll: () => [], classList: { toggle() {} }, prepend() {}, append() {},
+  };
+  const api = load(["closestCanvas", "firstFrameSizing", "matchFirstFrameCanvas", "chooseCanvasManually", "renderFrame"], {
+    state, $: (id) => fields[id], persist() {}, refreshRunState() {}, toast: (value) => messages.push(value),
+    make: (tag) => { const el = {}; if (tag === "img") images.push(el); return el; },
+  });
+  return { ...api, state, fields, images, messages };
+}
+
+test("first-frame sizing defers until config is ready and respects later manual selections", () => {
+  const f = frameFixture();
+  f.state.cfg = null;
+  f.renderFrame("first");
+  Object.assign(f.images[0], { naturalWidth: 3000, naturalHeight: 4000 });
+  f.images[0].onload();
+  assert.equal(f.state.first.matchCanvasPending, true);
+  f.state.cfg = { canvases: aspectCanvases };
+  f.matchFirstFrameCanvas();
+  assert.equal(f.fields.canvas.value, aspectCanvases[6]);
+  f.fields.canvas.value = aspectCanvases[4];
+  f.chooseCanvasManually();
+  f.matchFirstFrameCanvas();
+  f.images[0].onload();
+  assert.equal(f.fields.canvas.value, aspectCanvases[4]);
+  assert.equal(f.messages.length, 1);
+});
+
+test("stale first-frame loads and last-frame previews cannot override the current canvas", () => {
+  const f = frameFixture();
+  f.renderFrame("first");
+  const old = f.images[0];
+  f.state.first = { file: { name: "replacement.jpg" }, url: "blob:new", matchCanvasPending: true };
+  f.renderFrame("first");
+  Object.assign(old, { naturalWidth: 3000, naturalHeight: 4000 });
+  old.onload();
+  assert.equal(f.state.first.dimensions, undefined);
+  Object.assign(f.images[1], { naturalWidth: 1000, naturalHeight: 1000 });
+  f.images[1].onload();
+  assert.equal(f.fields.canvas.value, aspectCanvases[4]);
+  f.state.last = { file: { name: "last.jpg" }, url: "blob:last" };
+  f.renderFrame("last");
+  assert.equal(f.images[2].onload, undefined);
+  f.state.first = null;
+  old.onload();
+  assert.equal(f.fields.canvas.value, aspectCanvases[4]);
+});
+
+test("manual choice before image decoding and failed previews leave the canvas usable", () => {
+  const f = frameFixture();
+  f.renderFrame("first");
+  assert.equal(f.firstFrameSizing(), true);
+  f.chooseCanvasManually();
+  Object.assign(f.images[0], { naturalWidth: 3000, naturalHeight: 4000 });
+  f.images[0].onload();
+  assert.equal(f.fields.canvas.value, aspectCanvases[0]);
+  assert.equal(f.firstFrameSizing(), false);
+  f.state.first.matchCanvasPending = true;
+  delete f.state.first.dimensions;
+  f.images[0].onerror();
+  assert.equal(f.firstFrameSizing(), false);
+  assert.match(f.messages.at(-1), /Choose Canvas manually/);
+});
+
+test("an explicit Reference canvas choice also cancels a pending Basic auto-match", () => {
+  const f = frameFixture();
+  f.state.mode = "reference";
+  f.fields.canvas.value = aspectCanvases[4];
+  f.chooseCanvasManually();
+  f.state.first.dimensions = [1080, 1920];
+  f.state.mode = "basic";
+  f.matchFirstFrameCanvas();
+  assert.equal(f.fields.canvas.value, aspectCanvases[4]);
+});
+
+test("pending Basic matching never changes Reference mode and is applied once on return", () => {
+  const f = samplingFixture();
+  f.state.cfg.canvases = aspectCanvases;
+  f.state.first = { matchCanvasPending: true, dimensions: [1080, 1920] };
+  f.setMode("reference");
+  assert.equal(f.fields.canvas.value, "wide");
+  f.setMode("basic");
+  assert.equal(f.fields.canvas.value, aspectCanvases[2]);
+  f.fields.canvas.value = aspectCanvases[4];
+  f.setMode("reference");
+  f.setMode("basic");
+  assert.equal(f.fields.canvas.value, aspectCanvases[4]);
+});
+
+test("generation cannot submit Basic mode before the automatic first-frame choice is ready", () => {
+  const f = inputFixture();
+  f.state.first.matchCanvasPending = true;
+  assert.throws(() => f.generationInputs(), /finish loading/);
+  f.state.first.matchCanvasPending = false;
+  assert.equal(f.generationInputs().input.canvas, f.saved.canvas);
 });

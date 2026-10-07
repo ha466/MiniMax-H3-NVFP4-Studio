@@ -1084,8 +1084,9 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
                   </div>
                 </div>
                 <p class="hint">
-                  Images are cropped to a supported aspect ratio. The report
-                  lists the final canvas.
+                  A new first frame automatically selects the closest supported
+                  aspect ratio. You can then change Canvas manually. Images are
+                  cropped to fit the selected canvas.
                 </p>
               </div>
               <div id="reference-panel" hidden>
@@ -1547,8 +1548,9 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
         );
       }
       function refreshRunState() {
+        const readingFirst = firstFrameSizing();
         $("run").disabled =
-          state.busy || !state.cfg || !state.ready || !state.client;
+          state.busy || readingFirst || !state.cfg || !state.ready || !state.client;
         $("editor").disabled = state.busy;
         $("reuse").disabled = state.busy;
         $("use-refined").disabled = state.busy;
@@ -1565,11 +1567,13 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
             : "Settings are locked while running. Cancel to make changes."
           : !state.cfg
             ? "Loading studio configuration…"
-            : !state.ready
-              ? "The model is loading. You can prepare your settings now."
-              : !state.client
-                ? "Connecting to the generation service…"
-                : "Ready · Ctrl / ⌘ + Enter to generate";
+            : readingFirst
+              ? "Reading first-frame dimensions…"
+              : !state.ready
+                ? "The model is loading. You can prepare your settings now."
+                : !state.client
+                  ? "Connecting to the generation service…"
+                  : "Ready · Ctrl / ⌘ + Enter to generate";
       }
       function settings() {
         return {
@@ -1738,6 +1742,7 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
               state.settingsRestored = true;
             } else if (current) applySettings(current);
             applyStartupSampling();
+            matchFirstFrameCanvas();
             renderLoras();
             renderMedia();
             refreshRunState();
@@ -1873,7 +1878,11 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
           updateSliders();
           updateLoraHint();
         }
-        if (remember) persist();
+        if (remember) {
+          matchFirstFrameCanvas();
+          persist();
+        }
+        refreshRunState();
       }
       $("mode-basic").onclick = () => setMode("basic");
       $("mode-reference").onclick = () => setMode("reference");
@@ -1905,6 +1914,48 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
       function releaseMedia(item) {
         if (item?.url) URL.revokeObjectURL(item.url);
       }
+      function closestCanvas(width, height, canvases) {
+        if (!(width > 0 && height > 0) || !Number.isFinite(width / height))
+          return null;
+        let best = null, bestDistance = Infinity, bestArea = Infinity;
+        for (const label of canvases || []) {
+          const match = /^(\d+)\s*[x×]\s*(\d+)(?:\s|$)/i.exec(label);
+          if (!match) continue;
+          const w = Number(match[1]), h = Number(match[2]);
+          if (!(w > 0 && h > 0)) continue;
+          // Relative ratio error is symmetric for portrait and landscape.
+          const distance = Math.abs(Math.log((w / h) / (width / height))),
+            area = w * h;
+          if (distance < bestDistance - 1e-9 ||
+              (Math.abs(distance - bestDistance) <= 1e-9 && area < bestArea)) {
+            best = label;
+            bestDistance = distance;
+            bestArea = area;
+          }
+        }
+        return best;
+      }
+      function firstFrameSizing() {
+        return state.mode === "basic" && !!state.first?.matchCanvasPending &&
+          !state.first.dimensions;
+      }
+      function matchFirstFrameCanvas() {
+        const first = state.first;
+        if (state.mode !== "basic" || state.busy || !state.cfg ||
+            !first?.matchCanvasPending || !first.dimensions) return;
+        const canvas = closestCanvas(...first.dimensions, state.cfg.canvases);
+        first.matchCanvasPending = false;
+        if (canvas) {
+          $("canvas").value = canvas;
+          persist();
+          toast("Canvas matched to first frame: " + canvas);
+        }
+      }
+      function chooseCanvasManually() {
+        if (state.first) state.first.matchCanvasPending = false;
+        persist();
+        refreshRunState();
+      }
       function renderFrame(key) {
         const dz = $("dz-" + key),
           item = state[key];
@@ -1918,6 +1969,21 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
           const img = make("img");
           img.alt =
             key === "first" ? "First frame preview" : "Last frame preview";
+          if (key === "first") {
+            img.onload = () => {
+              if (state.first !== item) return;
+              // Browser image dimensions include EXIF orientation, like the backend's exif_transpose.
+              item.dimensions = [img.naturalWidth, img.naturalHeight];
+              matchFirstFrameCanvas();
+              refreshRunState();
+            };
+            img.onerror = () => {
+              if (state.first !== item) return;
+              item.matchCanvasPending = false;
+              toast("Could not read first-frame dimensions. Choose Canvas manually.");
+              refreshRunState();
+            };
+          }
           img.src = item.url;
           dz.prepend(img);
           const name = make("div", "filename", item.file.name);
@@ -1945,8 +2011,10 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
           try {
             validMedia(files[0], "images");
             releaseMedia(state[key]);
-            state[key] = { file: files[0], url: URL.createObjectURL(files[0]) };
+            state[key] = { file: files[0], url: URL.createObjectURL(files[0]),
+              matchCanvasPending: key === "first" };
             renderFrame(key);
+            refreshRunState();
             if (files.length > 1)
               toast("Each keyframe slot uses only the first selected image.");
           } catch (e) {
@@ -1961,6 +2029,7 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
           state[key] = null;
           input.value = "";
           renderFrame(key);
+          refreshRunState();
         };
         input.onchange = () => set([...input.files]);
         wireDropzone(dz, set);
@@ -2345,8 +2414,9 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
           persist();
         };
       }
-      for (const id of ["prompt", "seed", "canvas", "upsample", "auto-seed"])
+      for (const id of ["prompt", "seed", "upsample", "auto-seed"])
         $(id).addEventListener("input", persist);
+      $("canvas").addEventListener("change", chooseCanvasManually);
       $("lora").onchange = () => {
         state.startupSamplingPending = false;
         suggestSteps();
@@ -2393,6 +2463,8 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
         $("examples").append(button);
       }
       function generationInputs() {
+        if (firstFrameSizing())
+          throw new Error("Wait for the first-frame image to finish loading.");
         const saved = settings(),
           prompt = saved.prompt.trim();
         if (!prompt)
@@ -2638,6 +2710,7 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
         if (state.busy) return;
         if (state.lastSettings) {
           state.startupSamplingPending = false;
+          if (state.first) state.first.matchCanvasPending = false;
           applySettings(state.lastSettings);
           persist();
           toast(

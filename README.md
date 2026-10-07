@@ -45,7 +45,7 @@ stop immediately.**
 
 | Setting | Current behavior |
 |---|---|
-| Canvas | 16 presets; default `960x544 · 16:9 fast` |
+| Canvas | 16 presets; Basic mode matches each newly uploaded first frame to the closest supported aspect ratio, preferring the smaller canvas on a tie; otherwise defaults to `960x544 · 16:9 fast` |
 | Aspect ratios | Landscape, portrait, square, 4:3, 3:4 and 21:9; the exact labels come from `/studio-config` |
 | Duration slider | 2–14 seconds, default 5 seconds |
 | Output frame rate | 24 fps |
@@ -57,7 +57,11 @@ stop immediately.**
 The app lowers the upstream pipeline's five-second minimum to permit short clips. API requests validate the same
 2–14 second and 2–40 step limits, a nonempty prompt and a non-negative integer seed up to `2**53 - 1`. Uploaded
 keyframes are EXIF-oriented, converted to RGB and center-cropped to the **selected** canvas in temporary copies.
-The canvas remains explicit even with two keyframes. Each keyframe is limited to 128 MiB and 40 million pixels.
+In the UI, first-frame dimensions are read locally with EXIF orientation; automatic matching does not call the
+conditioner or book a GPU. Manual Canvas changes after upload are retained. The last frame does not choose the
+canvas, and Mixed references keeps its selected canvas. Arbitrary source ratios can still require cropping to
+the nearest supported preset. API callers continue to pass an explicit canvas, even with two keyframes.
+Each keyframe is limited to 128 MiB and 40 million pixels.
 
 `index.html` is a custom frontend served by `gradio.Server`. `@app.api(name="generate")` retains Gradio's queue,
 SSE events, concurrency handling, ZeroGPU bookings and `gradio_client` compatibility. The custom routes are
