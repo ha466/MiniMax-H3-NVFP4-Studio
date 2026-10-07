@@ -275,26 +275,43 @@ def _generate(prompt_embeds, text_token_tags, image, last_image, height, width, 
 def _generate_locked(prompt_embeds, text_token_tags, image, last_image, height, width, num_frames, steps, seed, lora="larry",
                      mode="basic", references=None, custom_adapters=None):
     """The only thing on GPU time: the packed-sequence denoise loop and the two decoders.
-    Only the three generated outputs come back — a `@spaces.GPU` return crosses a process boundary by pickling, and
-    the full `PipelineState` still holds the packed latents, the rotary grid and the row indices on the card.
+    Only generated outputs and small scalar timing data come back: a `@spaces.GPU` return crosses a process
+    boundary, while the full `PipelineState` still holds packed latents, rotary grids and row indices on the card.
     """
     import torch
 
     import h3_lora
 
+    worker_started = time.perf_counter()
+
+    def synchronized_time():
+        if hasattr(torch, "cuda") and torch.cuda.is_available():
+            torch.cuda.synchronize()
+        return time.perf_counter()
+
+    placed = synchronized_time()
+    if PLACEMENT == "lazy":
+        # Merge on the destination GPU, before moving the two VAEs there.
+        PIPE.transformer.to("cuda")
+    placement_seconds = synchronized_time() - placed
+    switched = time.perf_counter()
     # Rebuild the requested LoRA from the original base in place (a no-op when the state already matches).
     # The live parameter storage stays stable, including for compiled AoTI blocks.
     if custom_adapters is None:
         active_lora = h3_lora.set_active(PIPE.transformer, lora)
     else:
         active_lora = h3_lora.set_active(PIPE.transformer, lora, custom_adapters=custom_adapters)
+    switch_seconds = synchronized_time() - switched
 
+    placed = time.perf_counter()
     if PLACEMENT == "lazy":
         PIPE.to("cuda")
     elif PLACEMENT == "pack":
         PIPE.vae.to("cuda")
         PIPE.audio_vae.to("cuda")
+    placement_seconds += synchronized_time() - placed
 
+    pipeline_started = time.perf_counter()
     inputs = dict(
         prompt_embeds=prompt_embeds.to("cuda"),
         text_token_tags=text_token_tags,
@@ -312,7 +329,13 @@ def _generate_locked(prompt_embeds, text_token_tags, image, last_image, height, 
         state = REF_PIPE(**inputs, references=build_references(references), output_type="np")
     else:
         state = PIPE(**inputs, image=image, last_image=last_image)
-    return state.get("videos")[0], state.get("audio")[0].cpu(), state.get("sampling_rate"), active_lora
+    pipeline_seconds = synchronized_time() - pipeline_started
+    frames, audio, sampling_rate = state.get("videos")[0], state.get("audio")[0].cpu(), state.get("sampling_rate")
+    timesteps = state.get("timesteps")
+    timings = {"lora_seconds": switch_seconds, "placement_seconds": placement_seconds,
+               "pipeline_seconds": pipeline_seconds, "worker_seconds": time.perf_counter() - worker_started,
+               "denoise_iterations": len(timesteps) if timesteps is not None else None}
+    return frames, audio, sampling_rate, active_lora, timings
 
 
 def _fit_keyframe(image_path, current_canvas):
@@ -376,6 +399,16 @@ def _resolve_lora(lora, use_lora) -> str:
     return lora
 
 
+def _default_turbo() -> str:
+    """Prefer the premerged startup adapter; still enable acceleration if startup was explicitly off."""
+    state = getattr(getattr(PIPE, "transformer", None), "_lora_state", None)
+    if not state:
+        return "off"
+    if state["active"] in state["sets"]:
+        return state["active"]
+    return next((name for name in ("larry_v4", "larry", "lightx") if name in state["sets"]), "off")
+
+
 def generate(prompt, image_path=None, last_image_path=None, canvas=DEFAULT_CANVAS, duration=5, steps=6, seed=42,
              upsample=False, use_lora=True, lora="", ip_token=None, mode="basic", reference_images=None,
              reference_videos=None, reference_audios=None, custom_loras="[]"):
@@ -390,7 +423,7 @@ def generate(prompt, image_path=None, last_image_path=None, canvas=DEFAULT_CANVA
     import h3_reference
     from diffusers.utils import encode_video
 
-    lora = "off" if mode == "reference" and not lora else _resolve_lora(lora, use_lora)
+    lora = (_default_turbo() if use_lora else "off") if mode == "reference" and not lora else _resolve_lora(lora, use_lora)
     first, last = _uploaded_path(image_path), _uploaded_path(last_image_path)
     references = None
     num_frames = snap_frames(duration)
@@ -440,7 +473,7 @@ def generate(prompt, image_path=None, last_image_path=None, canvas=DEFAULT_CANVA
                 return image.convert("RGB")
 
         started = time.time()
-        frames, audio, sampling_rate, active_lora = _generate(
+        frames, audio, sampling_rate, active_lora, timings = _generate(
             prompt_embeds, text_token_tags, keyframe(first), keyframe(last), height, width, num_frames,
             steps, seed, lora, mode, references, prepared
         )
@@ -460,9 +493,14 @@ def generate(prompt, image_path=None, last_image_path=None, canvas=DEFAULT_CANVA
         f"{width}x{height} · {num_frames} frames ({num_frames / FPS:.3f} s) · {int(steps)} steps · "
         f"conditioner {condition_seconds:.0f}s ({plan['num_text_tokens']} tokens"
         f"{', upsampled' if refined else ''}) · "
-        f"denoise + decode {generate_seconds:.0f}s ({generate_seconds / int(steps):.1f} s/step) · "
+        f"GPU request {generate_seconds:.0f}s (LoRA {timings['lora_seconds']:.1f}s, "
+        f"placement {timings['placement_seconds']:.1f}s, "
+        f"media encode + denoise + decode {timings['pipeline_seconds']:.1f}s, "
+        f"queue/startup/transfer {max(0, generate_seconds - timings['worker_seconds']):.1f}s) · "
         f"turbo LoRA {active_lora} · seed {int(seed)}"
     )
+    if timings.get("denoise_iterations") is not None:
+        report += f" · {timings['denoise_iterations']} denoise iterations ({int(steps)} requested schedule points)"
     if references:
         report += " · experimental shared-weight references: " + ", ".join(
             " / ".join(entry["labels"]) + " " + entry["name"] for entry in references
@@ -489,8 +527,8 @@ def _generate_api(prompt: str, image_path: FileData | None = None, last_image_pa
                   reference_audios: list[FileData] | None = None, custom_loras: str = "[]",
                   request: Request = None) -> tuple[FileData, str, str]:
     """Generate a video with a synchronized soundtrack. Returns (video, report, refined prompt).
-    `lora` selects the turbo LoRA: `larry` (default), `larry_v4`, `lightx`, or `off`. The legacy `use_lora` bool
-    still works when `lora` is empty. `steps` is honored as supplied; `/studio-config` lists suggested values.
+    `lora` selects the turbo LoRA: `larry`, `larry_v4`, `lightx`, or `off`. Empty `lora` keeps the legacy Basic
+    `use_lora` mapping, or selects the startup Turbo in Reference mode. `/studio-config` lists UI defaults.
     """
     # `request` is injected by the event system, not an API input; its x-ip-token bills the conditioner to the caller.
     ip_token = request.headers.get("x-ip-token") if request is not None else None
@@ -538,7 +576,7 @@ def studio_config():
            for name, spec in sets.items()},
         "off": {"label": "Off (base model)", "steps": 28},
     }
-    default_lora = state["active"] if state else "off"
+    default_lora = _default_turbo()
     common = {"min_duration": MIN_UI_DURATION, "max_duration": MAX_UI_DURATION,
               "default_canvas": DEFAULT_CANVAS, "loras": loras}
     return {
@@ -552,7 +590,7 @@ def studio_config():
                   {"id": "reference", "label": "Multimodal references", "experimental": True}],
         "mode_settings": {
             "basic": {**common, "default_lora": default_lora, "default_steps": loras[default_lora]["steps"]},
-            "reference": {**common, "default_lora": "off", "default_steps": 28},
+            "reference": {**common, "default_lora": default_lora, "default_steps": loras[default_lora]["steps"]},
         },
         "capabilities": {
             "reference": {"enabled": REF_PIPE is not None, "experimental": True,

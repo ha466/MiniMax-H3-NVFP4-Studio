@@ -35,7 +35,9 @@ ordinary style/character LoRAs have separate controls.
 
 The UI shows service readiness, upload previews, queue state, elapsed time and actionable errors. Settings lock
 while a request runs. Prompt and non-file settings, including ordinary LoRA sources and strengths, are saved in
-this browser's local storage; file selections are not restored after a reload. The last successful settings can
+this browser's local storage; file selections are not restored after a reload. Each page entry selects an available
+Turbo adapter and its suggested steps from the server, replacing old saved Off/step defaults. Explicit changes
+within the open page, including Off, are respected. The last successful settings can
 be reused, and output settings can be downloaded with the result. Mode changes remember each mode's sampling
 choices within the page. Turbo choices supply suggested steps, with a button to restore that suggestion after
 manual changes. **Cancel cancels waiting for the request; a running GPU job may continue and is not guaranteed to
@@ -48,7 +50,7 @@ stop immediately.**
 | Duration slider | 2–14 seconds, default 5 seconds |
 | Output frame rate | 24 fps |
 | Output frame count | Rounded up to `17 * n + 5`; requested 2 / 5 / 14 seconds become 2.333 / 5.167 / 14.375 seconds |
-| Sampling steps | Slider 2–40; Basic starts with Larry at 6; Mixed references starts with Turbo off at 28 |
+| Sampling steps | Slider 2–40; both modes default to premerged Larry v4 at 6 unless the deployment selects another startup adapter |
 | Prompt upsampling | Optional remote prompt rewrite, not video upscaling |
 | Negative prompt / CFG | No controls exposed by this application |
 
@@ -65,7 +67,8 @@ Gradio owns `/config`; replacing it would break client discovery. The single
 
 The `/generate` API accepts `lora="larry"`, `"larry_v4"`, `"lightx"` or `"off"`. An explicit selection takes
 precedence over the legacy `use_lora` boolean. In Basic mode, with `lora=""`, `use_lora=True` selects `larry` and
-`False` selects `off`, preserving older clients. Reference mode with an empty `lora` defaults to `off`. An unknown
+`False` selects `off`, preserving older clients. Reference mode with an empty `lora` uses the available startup
+Turbo adapter when `use_lora=True`, or `off` when false. An unknown
 explicit name is an error. API calls keep the supplied `steps` value;
 the frontend reads each loaded adapter's suggested steps and display name from `/studio-config`, and updates the
 step slider both on initial load and when switching adapters.
@@ -100,8 +103,9 @@ CPU, then decoded into upstream MiniMax-H3 reference objects inside the GPU work
 shares the existing transformer, VAEs, processors and schedulers with Basic mode by object identity. No second
 transformer or extra model checkpoint is downloaded. The upstream reference denoiser is normally paired with
 separately trained Ref2VA weights; reusing the current FL2VA weights here does **not** establish equivalent
-reference-following quality. Start with Turbo **off / 28 steps**. Other loaded Turbo adapters may be selected, but
-their quality with this shared-weight reference mode remains unverified. More reference tokens also increase
+reference-following quality. Both modes default to the premerged **Larry v4 / 6** for speed. Turbo can be switched
+off manually; the suggested base-model setting is 28. Turbo quality with this shared-weight reference mode
+depends on the inputs and is not established by shape compatibility. More reference tokens also increase
 attention work and memory use even though model weight storage is shared.
 
 ## Ordinary style and character LoRAs
@@ -134,7 +138,8 @@ without downloading tensor weights. Private or gated repositories work only when
 credentials have access; the browser does not request or save a Hugging Face token.
 
 Supported weights are **two-dimensional H3 reference-layout or diffusers/PEFT `lora_A` / `lora_B` pairs**, with or
-without the PEFT `.default` suffix. Reference QKV and SwiGLU rows receive the same conversion as the base model.
+without the PEFT `.default` suffix, and recognized H3 Kohya/Comfy `lora_unet_…lora_down/lora_up` pairs.
+Reference QKV and SwiGLU rows receive the same conversion as the base model.
 Alpha scaling comes from per-module alpha tensors, then PEFT `alpha_pattern` / `lora_alpha`, then supported
 safetensors alpha metadata; absent alpha defaults to the actual rank. Target names, shapes and finite values are
 validated against the loaded transformer. Other model architectures, unknown tensors, missing partners, bias or
@@ -156,8 +161,9 @@ strategy or promise that the maximum allowed stack fits every deployment.
 
 ## Turbo LoRAs
 
-The original Larry adapter remains the default. The additional v4 checkpoint is a separate selectable adapter,
-so existing API calls and startup defaults keep their previous selection.
+Larry v4 is premerged at startup and selected on page entry for both modes. A fresh ZeroGPU worker already has
+these weights, so the default request avoids merging all 363 target weights again. The original Larry adapter
+remains selectable, and legacy Basic API requests using only `use_lora` retain their original mapping.
 
 | API value | Source | Suggested steps |
 |---|---|---|
@@ -173,6 +179,12 @@ base model's weight footprint.
 `h3_lora.py` converts Larry's reference-model keys to the diffusers layout, including fused QKV splitting,
 SwiGLU gate/value reordering and the shared AdaLN layout. LightX uses native diffusers keys and its `alpha / rank`
 scale. Adapters are merged into the live parameters so AoTI can see them without runtime LoRA wrapper modules.
+
+When the live parameters are on CUDA, switching merges FP32 row chunks on that GPU. Only a chunk of the immutable
+CPU base and the low-rank factors are transferred, so no second full GPU checkpoint is allocated. CPU startup
+merges remain on CPU. CUDA merging temporarily disables autocast and TF32 and restores the caller's settings;
+turning all adapters off still restores the original bits. CPU and CUDA matrix products can differ slightly in
+rounding, while every switch on either path starts from the same immutable base. Logs identify the merge device.
 
 Switches rebuild affected parameters from the immutable original base plus the selected Turbo delta and every
 ordinary adapter delta, accumulated in float32 and cast once to the parameter dtype. They never subtract a
@@ -243,6 +255,13 @@ non-negative number of seconds. It affects the requested GPU booking and therefo
 There is no `H3_GPU_DURATION` setting in the current app. These are scheduling estimates, especially sensitive
 to placement, storage, CPU speed and whether AoTI is active; they do not guarantee a completion time.
 
+The result report separates remote conditioning, LoRA switching, placement, pipeline execution and request
+overhead (queue/startup/transfer). Pipeline execution includes media encoding, denoising and decoding; it is not
+divided by the requested steps as though all that time were transformer inference. The pinned scheduler counts
+the final zero in the requested sigma-grid size: 6 requested steps produce 5 denoising iterations. The report
+shows the executed schedule length when available. Disabling **Enhance prompt** avoids a remote rewrite, while
+the required text/media encoding still runs in the conditioner Space.
+
 ## Optional AoTI compilation
 
 AoTI is **off by default**. Set `H3_AOTI=1` to request the compiled transformer blocks from
@@ -293,7 +312,7 @@ canvas labels and image preparation.
 | `H3_LIGHTX` | `on` | Set `off` to skip LightX. |
 | `H3_LIGHTX_REPO` | `lightx2v/Minimax-h3-Turbo` | LightX repository. |
 | `H3_LIGHTX_FILE` | `minimax_h3_fl2v_turbo_4step_v0.1.safetensors` | LightX checkpoint. |
-| `H3_LORA_DEFAULT` | `larry` | Startup selection among loaded adapters or `off`. |
+| `H3_LORA_DEFAULT` | `larry_v4` | Startup selection among loaded adapters or `off`; matching this selection avoids a request-time merge. |
 | `H3_LORA_SWITCH_SECONDS` | Estimated from startup merge | Optional non-negative GPU booking margin for adapter switching; see above. |
 | `H3_CUSTOM_LORA_MAX_FILE_BYTES` | `2147483648` (2 GiB) | Maximum downloaded ordinary-LoRA file size. |
 | `H3_CUSTOM_LORA_MAX_STACK_BYTES` | `4294967296` (4 GiB) | Maximum combined ordinary-LoRA tensor budget. |

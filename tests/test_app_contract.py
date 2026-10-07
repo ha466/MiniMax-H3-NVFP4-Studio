@@ -5,6 +5,7 @@ import copy
 from pathlib import Path
 import sys
 import threading
+import time
 import types
 
 import pytest
@@ -73,7 +74,7 @@ def test_unknown_explicit_adapter_is_rejected(name):
 def config_namespace(monkeypatch, pipe):
     monkeypatch.setitem(sys.modules, "h3_lora", types.ModuleType("h3_lora"))
     return load_functions(
-        "studio_config",
+        "studio_config", "_default_turbo",
         PIPE=pipe,
         REF_PIPE=object() if pipe is not None else None,
         CANVASES={"landscape": (544, 960), "square": (544, 544)},
@@ -94,6 +95,8 @@ def test_studio_config_uses_loaded_adapter_metadata(monkeypatch):
     assert config["default_canvas"] == "landscape"
     assert (config["min_duration"], config["max_duration"]) == (2, 14)
     assert config["default_lora"] == "larry_v4"
+    assert config["mode_settings"]["reference"]["default_lora"] == "larry_v4"
+    assert config["mode_settings"]["reference"]["default_steps"] == 7
     assert config["loras"] == {
         "larry": {"label": "Original Larry", "source": "repo/original.safetensors", "steps": 9},
         "larry_v4": {"label": "Larry v4 (step600 EMA)", "source": "repo/v4.safetensors", "steps": 7},
@@ -106,6 +109,18 @@ def test_studio_config_before_adapter_load(monkeypatch, pipe):
     config = config_namespace(monkeypatch, pipe)["studio_config"]()
     assert config["default_lora"] == "off"
     assert config["loras"] == {"off": {"label": "Off (base model)", "steps": 28}}
+
+
+@pytest.mark.parametrize("active,sets,expected", [
+    ("larry_v4", {"larry_v4": {}, "larry": {}}, "larry_v4"),
+    ("lightx", {"larry_v4": {}, "lightx": {}}, "lightx"),
+    ("off", {"larry_v4": {}, "larry": {}}, "larry_v4"),
+    ("off", {"larry": {}}, "larry"),
+    ("off", {}, "off"),
+])
+def test_accelerated_default_follows_premerged_or_available_weights(active, sets, expected):
+    pipe = types.SimpleNamespace(transformer=types.SimpleNamespace(_lora_state={"active": active, "sets": sets}))
+    assert load_functions("_default_turbo", PIPE=pipe)["_default_turbo"]() == expected
 
 
 class ObservedLock:
@@ -157,7 +172,7 @@ def generation_namespace(monkeypatch, pipe, lock, switch):
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setitem(sys.modules, "h3_lora", lora)
     return load_functions(
-        "_generate", "_generate_locked", PIPE=pipe, PLACEMENT="offload", _MODEL_LOCK=lock
+        "_generate", "_generate_locked", PIPE=pipe, PLACEMENT="offload", _MODEL_LOCK=lock, time=time
     )
 
 

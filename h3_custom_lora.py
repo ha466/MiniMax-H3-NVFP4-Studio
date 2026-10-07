@@ -28,7 +28,23 @@ DISK_RESERVE_BYTES = 256 * 1024**2
 _CACHE: OrderedDict = OrderedDict()
 _CACHE_LOCK = threading.RLock()
 _PAIR = re.compile(r"^(.*)\.lora_([AB])(?:\.default)?\.weight$")
+_DOWN_UP_PAIR = re.compile(r"^(.*)\.lora_(down|up)\.weight$")
 _ALPHA = re.compile(r"^(.*)\.(?:alpha|lora_alpha)$")
+
+# Kohya flattens module paths with underscores, which are also part of real H3 identifiers. Decode only this
+# explicit H3 grammar; replacing every underscore with a dot corrupts out_proj, qkv_proj, token_refiner, etc.
+_REFERENCE_SUFFIXES = {
+    "attn_qkv_proj": "attn.qkv_proj", "attn_out_proj": "attn.out_proj",
+    "mlp_fc1": "mlp.fc1", "mlp_fc2": "mlp.fc2", "adaln_proj_linear": "adaln_proj.linear",
+}
+_DIFFUSERS_SUFFIXES = {
+    "attn_to_q": "attn.to_q", "attn_to_k": "attn.to_k", "attn_to_v": "attn.to_v",
+    "attn_to_out_0": "attn.to_out.0", "ff_net_0_proj": "ff.net.0.proj", "ff_net_2": "ff.net.2",
+    "adaln_proj_linear": "adaln_proj.linear",
+}
+_FLAT_BLOCK = re.compile(
+    r"^(token_refiner_refiner_blocks|token_refiner_blocks|transformer_blocks|blocks)_(0|[1-9][0-9]*)_(.+)$"
+)
 
 
 def _safe_path(value: str, label: str) -> str:
@@ -114,33 +130,68 @@ def _normalize_name(name):
     for prefix in ("base_model.model.", "model.diffusion_model.", "diffusion_model.", "transformer."):
         if name.startswith(prefix):
             name = name[len(prefix):]
+    for prefix in ("lora_unet_", "lora_transformer_"):
+        if not name.startswith(prefix):
+            continue
+        flat = name[len(prefix):]
+        if flat.startswith("diffusion_model_"):
+            flat = flat[len("diffusion_model_"):]
+        match = _FLAT_BLOCK.fullmatch(flat)
+        if match:
+            container, index, suffix = match.groups()
+            reference = container in ("blocks", "token_refiner_blocks")
+            suffixes = _REFERENCE_SUFFIXES if reference else _DIFFUSERS_SUFFIXES
+            # Token refiners have no timestep AdaLN projection.
+            if suffix in suffixes and not (container.startswith("token_refiner_") and suffix == "adaln_proj_linear"):
+                containers = {
+                    "blocks": "blocks", "token_refiner_blocks": "token_refiner.blocks",
+                    "transformer_blocks": "transformer_blocks",
+                    "token_refiner_refiner_blocks": "token_refiner.refiner_blocks",
+                }
+                return f"{containers[container]}.{index}.{suffixes[suffix]}"
+        final = {"final_layer_adaln_proj_linear": "final_layer.adaln_proj.linear", "norm_out_linear": "norm_out.linear"}
+        if flat in final:
+            return final[flat]
+        raise ValueError(f"Unsupported flattened H3 LoRA module `{name}`; its module path cannot be mapped unambiguously")
     return name
 
 
 def decode_adapter(tensors: dict, metadata: dict, adapter_config: dict, inner_dim: int) -> dict:
-    """Decode explicit reference or diffusers PEFT A/B pairs; reject every unknown tensor."""
+    """Decode H3 reference/diffusers PEFT A/B or Kohya down/up pairs; reject unknown or ambiguous tensors."""
     from h3_lora import _larry_targets
 
     if adapter_config.get("use_dora") or adapter_config.get("use_rslora"):
         raise ValueError("DoRA and rank-stabilized LoRA formats are not supported")
     if adapter_config.get("modules_to_save") or adapter_config.get("bias", "none") != "none":
         raise ValueError("LoRA adapters containing saved modules or bias updates are not supported")
-    pairs, alphas = {}, {}
+    pairs, alphas, origins, formats = {}, {}, {}, {}
     for key, value in tensors.items():
         match = _PAIR.fullmatch(key)
+        down_up_match = _DOWN_UP_PAIR.fullmatch(key)
         alpha_match = _ALPHA.fullmatch(key)
-        if match:
-            name, part = _normalize_name(match[1]), match[2]
+        supported = match or down_up_match or alpha_match
+        if supported:
+            name = _normalize_name(supported[1])
+            original = origins.setdefault(name, supported[1])
+            if original != supported[1]:
+                raise ValueError(f"Ambiguous LoRA module aliases `{original}` and `{supported[1]}` map to `{name}`")
+        if match or down_up_match:
+            part = match[2] if match else {"down": "A", "up": "B"}[down_up_match[2]]
+            pair_format = "A/B" if match else "down/up"
+            if formats.setdefault(name, pair_format) != pair_format:
+                raise ValueError(f"Mixed LoRA A/B and down/up pairs for `{name}`")
             if part in pairs.setdefault(name, {}):
                 raise ValueError(f"Duplicate LoRA {part} tensor for `{name}`")
             pairs[name][part] = value
         elif alpha_match and value.numel() == 1:
-            name = _normalize_name(alpha_match[1])
             if name in alphas:
                 raise ValueError(f"Duplicate LoRA alpha for `{name}`")
             alphas[name] = _number(value.item(), "LoRA alpha")
         else:
-            raise ValueError(f"Unsupported LoRA tensor `{key}`; expected H3 reference or diffusers PEFT lora_A/lora_B pairs")
+            raise ValueError(
+                f"Unsupported LoRA tensor `{key}`; expected H3 reference/diffusers lora_A/lora_B "
+                "or Kohya lora_down/lora_up pairs"
+            )
     if not pairs:
         raise ValueError("LoRA file contains no supported A/B weight pairs")
     if alphas.keys() - pairs.keys():

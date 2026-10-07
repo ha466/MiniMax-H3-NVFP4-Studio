@@ -26,6 +26,7 @@ loading either one), `H3_LIGHTX=off` skips lightx, and `H3_LORA_DEFAULT` selects
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import math
 import os
 import time
@@ -42,7 +43,7 @@ LIGHTX_ALPHA = 8
 # The card's sharpness/artifact dial for the larry LoRA: >1 against blurry ghosting/smear, <1 against grain.
 LARRY_STRENGTH = float(os.environ.get("H3_LORA_STRENGTH", "1.0"))
 LARRY_V4_STRENGTH = float(os.environ.get("H3_LORA_V4_STRENGTH", "1.0"))
-DEFAULT_LORA = os.environ.get("H3_LORA_DEFAULT", "larry")
+DEFAULT_LORA = os.environ.get("H3_LORA_DEFAULT", "larry_v4")
 _ROWS_PER_CHUNK = 512
 
 
@@ -158,46 +159,88 @@ def _capture_originals(params, targets):
 
 
 @torch.no_grad()
+def _merge_weight(param, base, updates, key):
+    """Merge a single weight on its live device, retaining only row chunks of the immutable CPU base."""
+    device = param.device
+    on_cuda = device.type == "cuda"
+    if not updates:
+        param.copy_(base, non_blocking=on_cuda)
+        return
+    prepared = [(a.to(device=device, dtype=torch.float32, non_blocking=on_cuda), b, scale)
+                for (a, b), scale in updates]
+    # Keep finite validation on-device until this target is finished. Synchronizing every row chunk would
+    # serialize its upload, matmul and copy, undoing the benefit of doing the work on CUDA.
+    finite = torch.ones((), device=device, dtype=torch.bool) if on_cuda else None
+    for start in range(0, base.shape[0], _ROWS_PER_CHUNK):
+        stop = start + _ROWS_PER_CHUNK
+        # CUDA receives at most one row chunk of base, never a second complete checkpoint. Every addition is
+        # out-of-place, so a CPU FP32 base may also be read without cloning or mutation.
+        merged = base[start:stop].to(device=device, dtype=torch.float32, non_blocking=on_cuda)
+        for a32, b, scale in prepared:
+            b32 = b[start:stop].to(device=device, dtype=torch.float32, non_blocking=on_cuda)
+            delta = b32 @ a32
+            merged = merged + delta * scale
+        rounded = merged.to(dtype=param.dtype)
+        minimum, maximum = torch.aminmax(rounded)
+        chunk_finite = torch.isfinite(minimum) & torch.isfinite(maximum)
+        if on_cuda:
+            finite.logical_and_(chunk_finite)
+        elif not chunk_finite:
+            raise ValueError(f"LoRA merge overflow for `{key}`; check the adapter weights, alpha and strength")
+        param[start:stop].copy_(rounded, non_blocking=on_cuda)
+    if on_cuda and not finite:
+        # The caller has already invalidated the model state. Any partially written target is rebuilt from
+        # immutable originals on retry, and inference cannot run after this failure.
+        raise ValueError(f"LoRA merge overflow for `{key}`; check the adapter weights, alpha and strength")
+
+
+@contextmanager
+def _strict_cuda_matmul(enabled):
+    """Do actual FP32 CUDA merges even inside inference autocast; restore the caller's precision setting."""
+    if not enabled:
+        yield
+        return
+    backend = torch.backends.cuda.matmul
+    previous = backend.fp32_precision
+    try:
+        backend.fp32_precision = "ieee"
+        with torch.autocast(device_type="cuda", enabled=False):
+            yield
+    finally:
+        backend.fp32_precision = previous
+
+
+@torch.no_grad()
 def _write_from_originals(state, params, name, targets):
     specs = ([state["sets"][name]] if name != "off" else []) + state.get("pending_custom", state.get("custom", []))
     ordered = sorted(targets)
+    cuda_devices = {params[key].device for key in ordered if params[key].device.type == "cuda"}
     started = last_report = time.perf_counter()
     completed = 0
+    succeeded = False
     print(f"[lora] merge started: Turbo `{name}`, {len(specs) - int(name != 'off')} ordinary adapters, "
-          f"{len(ordered)} target weights", flush=True)
+          f"{len(ordered)} target weights · {'CUDA' if cuda_devices else 'CPU'} FP32", flush=True)
     try:
-        for key in ordered:
-            param, base = params[key], state["base_weights"][key]
-            if tuple(param.shape) != tuple(base.shape) or param.dtype != base.dtype:
-                raise ValueError(f"LoRA target `{key}` changed shape or dtype after initialization")
-            updates = [(spec["updates"][key], spec["scale"] * spec.get("target_scales", {}).get(key, 1.0))
-                       for spec in specs if key in spec["updates"] and spec["scale"] != 0]
-            if not updates:
-                param.copy_(base)
-            else:
-                prepared = [(a.to(device="cpu", dtype=torch.float32), b, scale) for (a, b), scale in updates]
-                # Bound temporary FP32 memory to a few rows, rather than allocating a full dense delta.
-                for start in range(0, base.shape[0], _ROWS_PER_CHUNK):
-                    stop = start + _ROWS_PER_CHUNK
-                    # Every addition is out-of-place: even an FP32 base can be read without cloning or mutation.
-                    merged = base[start:stop].float()
-                    for a32, b, scale in prepared:
-                        delta = b[start:stop].to(device="cpu", dtype=torch.float32) @ a32
-                        merged = merged + delta * scale
-                    rounded = merged.to(dtype=param.dtype)
-                    # A single reduction propagates NaN and catches both infinity signs, avoiding a full
-                    # elementwise finite mask and its multiple scans over tens of GiB of BF16 weights.
-                    minimum, maximum = torch.aminmax(rounded)
-                    if not (torch.isfinite(minimum) & torch.isfinite(maximum)):
-                        raise ValueError(f"LoRA merge overflow for `{key}`; check the adapter weights, alpha and strength")
-                    param[start:stop].copy_(rounded)
-            completed += 1
-            now = time.perf_counter()
-            if now - last_report >= 60 and completed < len(ordered):
-                print(f"[lora] merge progress: {completed}/{len(ordered)} target weights in {now - started:.0f}s", flush=True)
-                last_report = now
+        with _strict_cuda_matmul(bool(cuda_devices)):
+            for key in ordered:
+                param, base = params[key], state["base_weights"][key]
+                if tuple(param.shape) != tuple(base.shape) or param.dtype != base.dtype:
+                    raise ValueError(f"LoRA target `{key}` changed shape or dtype after initialization")
+                updates = [(spec["updates"][key], spec["scale"] * spec.get("target_scales", {}).get(key, 1.0))
+                           for spec in specs if key in spec["updates"] and spec["scale"] != 0]
+                _merge_weight(param, base, updates, key)
+                completed += 1
+                now = time.perf_counter()
+                if now - last_report >= 60 and completed < len(ordered):
+                    print(f"[lora] merge progress: {completed}/{len(ordered)} target weights in {now - started:.0f}s", flush=True)
+                    last_report = now
+            # Plain base restoration also uses asynchronous copies. Complete those before reporting success,
+            # restoring global precision, or allowing a subsequent inference transaction.
+            for device in cuda_devices:
+                torch.cuda.synchronize(device)
+            succeeded = True
     finally:
-        outcome = "completed" if completed == len(ordered) else "interrupted"
+        outcome = "completed" if succeeded else "interrupted"
         print(f"[lora] merge {outcome}: {completed}/{len(ordered)} target weights "
               f"in {time.perf_counter() - started:.1f}s", flush=True)
 

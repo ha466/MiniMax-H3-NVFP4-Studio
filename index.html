@@ -1007,7 +1007,9 @@
 A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot</textarea
               >
               <div class="prompt-foot">
-                <label class="check"
+                <label
+                  class="check"
+                  title="Enhance prompt adds a remote rewrite."
                   ><input type="checkbox" id="upsample" />Enhance prompt</label
                 ><span class="hint" style="margin: 0"
                   >Ctrl / ⌘ + Enter to generate</span
@@ -1156,8 +1158,8 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
                   Check your tags after removing media.
                 </p>
                 <p class="hint warn" id="reference-experimental">
-                  Experimental: reuses the current model weights. Reference
-                  quality needs testing. Start with Turbo off and 28 steps.
+                  Experimental: reuses the current model weights. Turbo starts
+                  enabled for speed; reference quality still needs testing.
                 </p>
               </div>
               <p id="reference-unavailable" class="hint warn" hidden></p>
@@ -1410,6 +1412,7 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
         toastTimer: null,
         configLoading: null,
         settingsRestored: false,
+        startupSamplingPending: true,
       };
       const errorText = (e) => e?.message || String(e);
       const make = (tag, cls, text) => {
@@ -1488,6 +1491,54 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
             )
           : choices;
       }
+      function startupSampling(config, mode) {
+        const modeConfig = config.mode_settings?.[mode] || config;
+        const choices = modeConfig.loras || config.loras || {};
+        const specs = Array.isArray(choices)
+          ? Object.fromEntries(
+              choices
+                .filter((key) => config.loras?.[key])
+                .map((key) => [key, config.loras[key]]),
+            )
+          : choices;
+        const lora = [
+          modeConfig.default_lora,
+          config.default_lora,
+          "larry_v4",
+          ...Object.keys(specs),
+        ].find((key) => key && key !== "off" && specs[key]);
+        if (!lora) return null;
+        const steps = Number(
+          specs[lora].steps ?? modeConfig.default_steps ?? 6,
+        );
+        return {
+          lora,
+          steps: clamp(
+            Number.isFinite(steps) ? steps : 6,
+            config.min_steps ?? 2,
+            config.max_steps ?? 40,
+          ),
+        };
+      }
+      function applyStartupSampling() {
+        if (!state.startupSamplingPending) return;
+        const sampling = startupSampling(state.cfg, state.mode);
+        if (!sampling) return;
+        $("lora").value = sampling.lora;
+        $("steps").value = sampling.steps;
+        // A boot-time Off-only config must not survive in a remembered mode.
+        for (const [mode, preferences] of Object.entries(
+          state.modePreferences,
+        )) {
+          const defaults = startupSampling(state.cfg, mode);
+          if (defaults)
+            state.modePreferences[mode] = { ...preferences, ...defaults };
+        }
+        state.startupSamplingPending = false;
+        updateSliders();
+        updateLoraHint();
+        persist();
+      }
       function referenceLimit(type) {
         return (
           referenceCapability()["max_" + type] ??
@@ -1548,7 +1599,7 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
           localStorage.setItem(STORAGE_KEY, JSON.stringify(settings()));
         } catch {}
       }
-      function applySettings(saved) {
+      function applySettings(saved, { restoreSampling = true } = {}) {
         if (!saved || typeof saved !== "object") return;
         setMode(
           saved.mode === "reference" && referenceCapability().enabled
@@ -1558,10 +1609,12 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
         );
         for (const key of ["prompt", "seed"])
           if (saved[key] !== undefined) $(key).value = saved[key];
-        for (const key of ["canvas", "lora"])
+        for (const key of restoreSampling ? ["canvas", "lora"] : ["canvas"])
           if ([...$(key).options].some((o) => o.value === saved[key]))
             $(key).value = saved[key];
-        for (const key of ["duration", "steps"])
+        for (const key of restoreSampling
+          ? ["duration", "steps"]
+          : ["duration"])
           if (Number.isFinite(saved[key]))
             $(key).value = clamp(
               saved[key],
@@ -1678,10 +1731,13 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
               try {
                 saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
               } catch {}
-              if (saved) applySettings(saved);
+              // Each visit starts with the server's acceleration defaults,
+              // even if an older session saved reference mode with Off / 28.
+              if (saved) applySettings(saved, { restoreSampling: false });
               else setMode(state.mode, false);
               state.settingsRestored = true;
             } else if (current) applySettings(current);
+            applyStartupSampling();
             renderLoras();
             renderMedia();
             refreshRunState();
@@ -2283,6 +2339,7 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
 
       for (const id of ["duration", "steps"]) {
         $(id).oninput = () => {
+          if (id === "steps") state.startupSamplingPending = false;
           updateSliders();
           updateLoraHint();
           persist();
@@ -2290,8 +2347,14 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
       }
       for (const id of ["prompt", "seed", "canvas", "upsample", "auto-seed"])
         $(id).addEventListener("input", persist);
-      $("lora").onchange = suggestSteps;
-      $("suggest-steps").onclick = suggestSteps;
+      $("lora").onchange = () => {
+        state.startupSamplingPending = false;
+        suggestSteps();
+      };
+      $("suggest-steps").onclick = () => {
+        state.startupSamplingPending = false;
+        suggestSteps();
+      };
       function newSeed() {
         const data = new Uint32Array(1);
         crypto.getRandomValues(data);
@@ -2574,6 +2637,7 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
       $("reuse").onclick = () => {
         if (state.busy) return;
         if (state.lastSettings) {
+          state.startupSamplingPending = false;
           applySettings(state.lastSettings);
           persist();
           toast(

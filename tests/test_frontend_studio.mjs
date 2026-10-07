@@ -199,3 +199,174 @@ test("unsafe output URLs are rejected and file paths are encoded", () => {
     "https://test.hf.space/gradio_api/file=%2Ftmp%2Ftest%20video.mp4",
   );
 });
+
+function samplingConfig({ ready = true, preferred = "larry_v4" } = {}) {
+  const loras = {
+    ...(ready
+      ? {
+          larry_v4: { label: "Larry v4", steps: 6 },
+          lightx: { label: "LightX", steps: 4 },
+        }
+      : {}),
+    off: { label: "Off", steps: 28 },
+  };
+  const defaults = {
+    loras,
+    default_lora: ready ? preferred : "off",
+    default_steps: loras[ready ? preferred : "off"].steps,
+  };
+  return {
+    ...defaults,
+    min_duration: 2,
+    max_duration: 14,
+    mode_settings: { basic: { ...defaults }, reference: { ...defaults } },
+  };
+}
+function samplingFixture(config = samplingConfig()) {
+  const media = { file: "keep-this-reference.png" };
+  const state = {
+    cfg: config,
+    mode: "basic",
+    modePreferences: {},
+    startupSamplingPending: true,
+    loras: [],
+    images: [media],
+    first: media,
+  };
+  const fields = {
+    prompt: { value: "Default prompt" },
+    seed: { value: 42 },
+    canvas: {
+      value: "wide",
+      options: [{ value: "wide" }, { value: "square" }],
+    },
+    lora: { value: "off", options: [{ value: "off" }] },
+    duration: { value: 5, min: 2, max: 14 },
+    steps: { value: 28, min: 2, max: 40 },
+    upsample: { checked: false },
+    "auto-seed": { checked: false },
+  };
+  const api = load(
+    [
+      "startupSampling",
+      "applyStartupSampling",
+      "modeSettings",
+      "loraSpecs",
+      "setMode",
+      "applySettings",
+    ],
+    {
+      state,
+      $: (id) => (fields[id] ??= { setAttribute() {} }),
+      clamp: (value, min, max) => Math.max(min, Math.min(max, Number(value))),
+      fillSelect: (id, entries, preferred) => {
+        fields[id].options = entries.map(([value]) => ({ value }));
+        fields[id].value = entries.some(([value]) => value === preferred)
+          ? preferred
+          : entries[0]?.[0];
+      },
+      referenceCapability: () => ({ enabled: true, experimental: true }),
+      loraLimits: () => ({ max_count: 4 }),
+      crypto: { randomUUID: () => "test-row" },
+      renderLoras() {},
+      updateSliders() {},
+      updateLoraHint() {},
+      persist() {},
+    },
+  );
+  return { ...api, state, fields, media };
+}
+test("page entry migrates saved reference Off/28 to Turbo without discarding other settings", () => {
+  const fixture = samplingFixture();
+  fixture.applySettings(
+    {
+      mode: "reference",
+      prompt: "Keep my scene",
+      canvas: "square",
+      duration: 12,
+      seed: 123,
+      lora: "off",
+      steps: 28,
+      upsample: true,
+      autoSeed: true,
+      custom_loras: [row()],
+    },
+    { restoreSampling: false },
+  );
+  fixture.applyStartupSampling();
+  assert.equal(fixture.state.mode, "reference");
+  assert.equal(fixture.fields.lora.value, "larry_v4");
+  assert.equal(fixture.fields.steps.value, 6);
+  assert.equal(fixture.fields.prompt.value, "Keep my scene");
+  assert.equal(fixture.fields.canvas.value, "square");
+  assert.equal(fixture.fields.duration.value, 12);
+  assert.equal(fixture.fields.seed.value, 123);
+  assert.equal(fixture.fields.upsample.checked, true);
+  assert.equal(fixture.fields["auto-seed"].checked, true);
+  assert.equal(fixture.state.loras[0].source, "author/model");
+  assert.equal(fixture.state.images[0], fixture.media);
+  assert.equal(fixture.state.first, fixture.media);
+});
+test("new visits start both modes with the server's accelerated defaults", () => {
+  for (const mode of ["basic", "reference"]) {
+    const fixture = samplingFixture();
+    fixture.setMode(mode, false);
+    fixture.applyStartupSampling();
+    assert.equal(fixture.fields.lora.value, "larry_v4");
+    assert.equal(fixture.fields.steps.value, 6);
+    assert.equal(fixture.fields.upsample.checked, false);
+  }
+});
+test("a temporary Off-only loading config does not prevent later Turbo defaults", () => {
+  const fixture = samplingFixture(samplingConfig({ ready: false }));
+  fixture.setMode("reference", false);
+  fixture.applyStartupSampling();
+  assert.equal(fixture.fields.lora.value, "off");
+  assert.equal(fixture.state.startupSamplingPending, true);
+  fixture.state.modePreferences.basic = { lora: "off", steps: 28, duration: 9 };
+  fixture.state.cfg = samplingConfig();
+  fixture.applySettings({ mode: "reference", lora: "off", steps: 28 });
+  fixture.applyStartupSampling();
+  assert.equal(fixture.fields.lora.value, "larry_v4");
+  assert.equal(fixture.fields.steps.value, 6);
+  assert.equal(fixture.state.modePreferences.basic.lora, "larry_v4");
+  assert.equal(fixture.state.modePreferences.basic.duration, 9);
+  assert.equal(fixture.state.startupSamplingPending, false);
+});
+test("manual Off and step choices survive mode switches and config refresh within the page", () => {
+  const fixture = samplingFixture();
+  fixture.setMode("reference", false);
+  fixture.applyStartupSampling();
+  fixture.fields.lora.value = "off";
+  fixture.fields.steps.value = 32;
+  fixture.setMode("basic");
+  assert.equal(fixture.fields.lora.value, "larry_v4");
+  fixture.setMode("reference");
+  assert.equal(fixture.fields.lora.value, "off");
+  assert.equal(fixture.fields.steps.value, 32);
+  fixture.applySettings({ mode: "reference", lora: "off", steps: 32 });
+  fixture.applyStartupSampling();
+  assert.equal(fixture.fields.lora.value, "off");
+  assert.equal(fixture.fields.steps.value, 32);
+});
+test("startup respects a different available server Turbo and its own step recommendation", () => {
+  const fixture = samplingFixture(samplingConfig({ preferred: "lightx" }));
+  fixture.applySettings(
+    { mode: "reference", lora: "off", steps: 28 },
+    { restoreSampling: false },
+  );
+  fixture.applyStartupSampling();
+  assert.equal(fixture.fields.lora.value, "lightx");
+  assert.equal(fixture.fields.steps.value, 4);
+});
+test("a deliberate sampling choice while loading is not overwritten when Turbo appears", () => {
+  const fixture = samplingFixture(samplingConfig({ ready: false }));
+  fixture.setMode("reference", false);
+  fixture.state.startupSamplingPending = false;
+  fixture.fields.steps.value = 30;
+  fixture.state.cfg = samplingConfig();
+  fixture.applySettings({ mode: "reference", lora: "off", steps: 30 });
+  fixture.applyStartupSampling();
+  assert.equal(fixture.fields.lora.value, "off");
+  assert.equal(fixture.fields.steps.value, 30);
+});

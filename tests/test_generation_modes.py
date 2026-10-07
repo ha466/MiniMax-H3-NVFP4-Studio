@@ -20,7 +20,7 @@ def namespace(**overrides):
                   os=os, tempfile=tempfile, time=time, uuid=uuid)
     values.update(overrides)
     return load_functions("generate", "snap_frames", "_validate_request", "_resolve_lora",
-                          "_uploaded_path", "_fit_keyframe", "_packed_rows", **values)
+                          "_uploaded_path", "_fit_keyframe", "_packed_rows", "_default_turbo", **values)
 
 
 @pytest.fixture
@@ -42,8 +42,10 @@ def flow(monkeypatch, tmp_path):
         return torch.zeros(1, 8, 4), torch.zeros(8), {"height": "64", "width": "96", "num_frames": str(args[4])}, {"num_text_tokens": 8}
     def gpu(*args):
         events.append(("gpu", args))
-        return "frames", "audio", 32000, args[9]
-    ns = namespace(PIPE=types.SimpleNamespace(transformer=object()), REF_PIPE=object(), LOAD_ERROR=None,
+        return "frames", "audio", 32000, args[9], {"lora_seconds": 0, "placement_seconds": 1,
+                                                  "pipeline_seconds": 3, "worker_seconds": 4, "denoise_iterations": 5}
+    transformer = types.SimpleNamespace(_lora_state={"active": "larry_v4", "sets": {"larry_v4": {}}})
+    ns = namespace(PIPE=types.SimpleNamespace(transformer=transformer), REF_PIPE=object(), LOAD_ERROR=None,
                    OUTPUT_DIR=str(tmp_path / "output"), FileData=types.SimpleNamespace,
                    encode_remote=encode, _generate=gpu)
     return ns, events, prepared
@@ -66,10 +68,13 @@ def test_reference_mode_orders_media_and_passes_custom_stack_before_gpu(flow, mo
     assert events[1][2] == {"rewrite_prompt": False, "ip_token": "caller", "references": refs}
     args = events[2][1]
     assert args[2:4] == (None, None)
-    assert args[9:12] == ("off", "reference", refs)
+    assert args[9:12] == ("larry_v4", "reference", refs)
     assert args[12] is prepared
     assert "experimental shared-weight" in result[1]
     assert "custom LoRAs" in result[1]
+    assert "LoRA 0.0s" in result[1]
+    assert "5 denoise iterations" in result[1]
+    assert "s/step" not in result[1]
 
 
 def test_keyframe_keeps_selected_canvas_and_original_and_cleans_copy_on_failure(flow, tmp_path):
@@ -167,7 +172,7 @@ def test_reference_worker_uses_shared_pipeline_and_active_stack_under_lock(monke
     monkeypatch.setattr(h3_reference, "build_references", build)
     monkeypatch.setattr(torch, "Generator", FakeGenerator)
     ns = load_functions("_generate", "_generate_locked", PIPE=base, REF_PIPE=pipeline,
-                        PLACEMENT="offload", _MODEL_LOCK=lock)
+                        PLACEMENT="offload", _MODEL_LOCK=lock, time=time)
     output = ns["_generate"](FakeTensor(), "tags", None, None, 64, 96, 56, 28, 42,
                              "off", "reference", refs, prepared)
     assert output[0] == "video" and output[3] == "off"

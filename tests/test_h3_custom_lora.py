@@ -214,3 +214,152 @@ def test_cached_adapter_does_not_require_new_disk_space(fake_hub, monkeypatch):
     monkeypatch.setattr(custom.shutil, "disk_usage", lambda path: SimpleNamespace(free=0))
     assert custom.prepare_adapters([{"source": "owner/repo"}], model)
     assert len(fake_hub.downloads) == 1
+
+
+# Small excerpts read from public safetensors headers with strict HTTP 206 Range requests, not downloaded weights:
+# https://huggingface.co/baka999/H3/blob/main/H3_VBVR_Pro_attn_only.safetensors (26,672-byte header, 208 tensors)
+# https://huggingface.co/baka999/H3/blob/main/Minimax_H3_Unlocked_V2.safetensors (68,359-byte header, 600 tensors)
+# The second file stores one scalar F32 alpha per module; five sampled scalar values were 16.0 (rank is 16).
+OBSERVED_HEADER_EXCERPTS = {
+    "H3_VBVR_Pro_attn_only.safetensors": {
+        "diffusion_model.blocks.0.attn.out_proj.lora_A.weight": ("BF16", (16, 7168)),
+        "diffusion_model.blocks.0.attn.out_proj.lora_B.weight": ("BF16", (5376, 16)),
+        "diffusion_model.blocks.0.attn.qkv_proj.lora_A.weight": ("BF16", (16, 5376)),
+        "diffusion_model.blocks.0.attn.qkv_proj.lora_B.weight": ("BF16", (21504, 16)),
+        "diffusion_model.token_refiner.blocks.1.attn.qkv_proj.lora_B.weight": ("BF16", (21504, 16)),
+    },
+    "Minimax_H3_Unlocked_V2.safetensors": {
+        "lora_unet_blocks_0_attn_out_proj.alpha": ("F32", ()),
+        "lora_unet_blocks_0_attn_out_proj.lora_down.weight": ("F32", (16, 7168)),
+        "lora_unet_blocks_0_attn_out_proj.lora_up.weight": ("F32", (5376, 16)),
+        "lora_unet_blocks_0_attn_qkv_proj.lora_up.weight": ("F32", (21504, 16)),
+        "lora_unet_blocks_0_mlp_fc1.lora_up.weight": ("F32", (28672, 16)),
+        "lora_unet_blocks_0_mlp_fc2.lora_down.weight": ("F32", (16, 14336)),
+    },
+}
+
+
+def kohya_tensors(module, a, b, alpha=None):
+    result = {f"{module}.lora_down.weight": a, f"{module}.lora_up.weight": b}
+    if alpha is not None:
+        result[f"{module}.alpha"] = torch.tensor(float(alpha))
+    return result
+
+
+def test_exact_reported_kohya_key_and_alpha_are_supported():
+    # The user's failing key, with small matrix widths but the same rank and alpha as its actual header.
+    a, b = torch.arange(48, dtype=torch.float32).reshape(16, 3), torch.ones(4, 16)
+    spec = custom.decode_adapter(kohya_tensors("lora_unet_blocks_0_attn_out_proj", a, b, 16), {}, {}, 3)
+    assert spec["target_scales"] == {"transformer_blocks.0.attn.to_out.0.weight": 1.0}
+    key, actual_a, actual_b = spec["entries"][0]
+    assert key == "transformer_blocks.0.attn.to_out.0.weight"
+    assert torch.equal(actual_b @ actual_a, b @ a)
+
+
+@pytest.mark.parametrize("module,expected", [
+    ("lora_unet_blocks_49_attn_out_proj", "transformer_blocks.49.attn.to_out.0.weight"),
+    ("lora_unet_token_refiner_blocks_1_attn_out_proj", "token_refiner.refiner_blocks.1.attn.to_out.0.weight"),
+    ("lora_unet_blocks_0_mlp_fc2", "transformer_blocks.0.ff.net.2.weight"),
+    ("lora_unet_blocks_0_adaln_proj_linear", "transformer_blocks.0.adaln_proj.linear.weight"),
+    ("lora_unet_final_layer_adaln_proj_linear", "norm_out.linear.weight"),
+    ("lora_unet_transformer_blocks_0_attn_to_out_0", "transformer_blocks.0.attn.to_out.0.weight"),
+    ("lora_transformer_transformer_blocks_0_attn_to_q", "transformer_blocks.0.attn.to_q.weight"),
+    ("lora_unet_token_refiner_refiner_blocks_1_ff_net_2", "token_refiner.refiner_blocks.1.ff.net.2.weight"),
+    ("lora_unet_diffusion_model_blocks_0_attn_out_proj", "transformer_blocks.0.attn.to_out.0.weight"),
+    ("diffusion_model.blocks.0.attn.out_proj", "transformer_blocks.0.attn.to_out.0.weight"),
+])
+def test_flattened_and_dotted_h3_module_grammar(module, expected):
+    a, b = torch.ones(2, 3), torch.ones(4, 2)
+    spec = custom.decode_adapter(kohya_tensors(module, a, b, 8), {}, {}, 3)
+    assert spec["entries"][0][0] == expected
+    assert spec["target_scales"] == {expected: 4.0}
+
+
+@pytest.mark.parametrize("container,target", [
+    ("blocks_0", "transformer_blocks.0"),
+    ("token_refiner_blocks_1", "token_refiner.refiner_blocks.1"),
+])
+def test_kohya_qkv_split_and_swiglu_permutation_match_full_delta(container, target):
+    a = torch.arange(8, dtype=torch.float32).reshape(2, 4) / 8
+    qkv_b = torch.arange(18, dtype=torch.float32).reshape(9, 2)
+    spec = custom.decode_adapter(kohya_tensors(f"lora_unet_{container}_attn_qkv_proj", a, qkv_b, 2), {}, {}, 3)
+    for (key, actual_a, actual_b), part, expected in zip(spec["entries"], "qkv", (qkv_b @ a).chunk(3)):
+        assert key == f"{target}.attn.to_{part}.weight"
+        assert torch.equal(actual_b @ actual_a, expected)
+    fc1_b = torch.arange(16, dtype=torch.float32).reshape(8, 2)
+    spec = custom.decode_adapter(kohya_tensors(f"lora_unet_{container}_mlp_fc1", a, fc1_b), {}, {}, 3)
+    key, actual_a, actual_b = spec["entries"][0]
+    gate, value = (fc1_b @ a).chunk(2)
+    assert key == f"{target}.ff.net.0.proj.weight"
+    assert torch.equal(actual_b @ actual_a, torch.cat((value, gate)))
+
+
+def test_native_diffusers_flat_swiglu_is_not_permuted_again():
+    a, b = torch.ones(2, 3), torch.arange(16, dtype=torch.float32).reshape(8, 2)
+    spec = custom.decode_adapter(kohya_tensors("lora_unet_transformer_blocks_0_ff_net_0_proj", a, b), {}, {}, 3)
+    assert spec["entries"][0][0] == "transformer_blocks.0.ff.net.0.proj.weight"
+    assert torch.equal(spec["entries"][0][2], b)
+
+
+@pytest.mark.parametrize("module", [
+    "lora_unet_blocks_0_attn_out_proj_extra", "lora_unet_double_blocks_0_img_attn_proj",
+    "lora_unet_blocks_00_attn_out_proj", "lora_unet_token_refiner_blocks_0_adaln_proj_linear",
+    "lora_unet_blocks_0_attn_out_projection", "lora_unet_left_right",
+])
+def test_unknown_flattened_modules_are_not_guessed(module):
+    with pytest.raises(ValueError, match="Unsupported flattened H3"):
+        custom.decode_adapter(kohya_tensors(module, torch.ones(2, 3), torch.ones(4, 2)), {}, {}, 3)
+
+
+def test_aliases_mixed_pair_formats_and_target_collisions_are_rejected():
+    a, b = torch.ones(2, 3), torch.ones(4, 2)
+    weights = kohya_tensors("lora_unet_blocks_0_attn_out_proj", a, b)
+    weights.update(kohya_tensors("blocks.0.attn.out_proj", a, b))
+    with pytest.raises(ValueError, match="Ambiguous LoRA module aliases"):
+        custom.decode_adapter(weights, {}, {}, 3)
+    mixed = {"blocks.0.attn.out_proj.lora_A.weight": a, "blocks.0.attn.out_proj.lora_up.weight": b}
+    with pytest.raises(ValueError, match="Mixed LoRA"):
+        custom.decode_adapter(mixed, {}, {}, 3)
+    weights = kohya_tensors("lora_unet_blocks_0_attn_out_proj", a, b)
+    weights.update(kohya_tensors("lora_unet_transformer_blocks_0_attn_to_out_0", a, b))
+    with pytest.raises(ValueError, match="same LoRA target"):
+        custom.decode_adapter(weights, {}, {}, 3)
+
+
+@pytest.mark.parametrize("suffix,rows,match", [("attn_qkv_proj", 8, "three attention"), ("mlp_fc1", 7, "even row")])
+def test_kohya_incompatible_reference_rows_are_rejected(suffix, rows, match):
+    with pytest.raises(ValueError, match=match):
+        custom.decode_adapter(kohya_tensors(f"lora_unet_blocks_0_{suffix}", torch.ones(2, 3), torch.ones(rows, 2)), {}, {}, 3)
+
+
+@pytest.mark.parametrize("filename", list(OBSERVED_HEADER_EXCERPTS))
+def test_observed_user_formats_validate_against_real_tiny_h3(tmp_path, filename):
+    pytest.importorskip("diffusers")
+    from diffusers import MiniMaxH3Transformer3DModel
+    from safetensors.torch import load_file
+    from h3_lora import _prepare_sets
+
+    model = MiniMaxH3Transformer3DModel(
+        num_attention_heads=2, attention_head_dim=16, hidden_size=32, num_layers=1, num_refiner_layers=1,
+        ffn_dim=64, text_dim=16, freq_dim=8, time_embed_hidden_dim=32, time_embed_dim=16, rope_freq_dim=2,
+    )
+    data = {}
+    if filename.startswith("H3_VBVR"):
+        for container in ("blocks.0", "token_refiner.blocks.0"):
+            for part, outputs in (("out_proj", 32), ("qkv_proj", 96)):
+                name = f"diffusion_model.{container}.attn.{part}"
+                data[name + ".lora_A.weight"] = torch.ones(16, 32, dtype=torch.bfloat16)
+                data[name + ".lora_B.weight"] = torch.ones(outputs, 16, dtype=torch.bfloat16)
+    else:
+        for module, inputs, outputs in (("attn_out_proj", 32, 32), ("attn_qkv_proj", 32, 96),
+                                        ("mlp_fc1", 32, 128), ("mlp_fc2", 64, 32)):
+            data.update(kohya_tensors(f"lora_unet_blocks_0_{module}", torch.ones(16, inputs), torch.ones(outputs, 16), 16))
+    path = tmp_path / filename
+    save_file(data, path)
+    before = {name: tensor.clone() for name, tensor in model.named_parameters()}
+    spec = custom.decode_adapter(load_file(path), {}, {}, 32)
+    spec["scale"] = 1.0
+    _prepare_sets({filename: spec}, dict(model.named_parameters()))
+    assert set(spec["target_scales"].values()) == {1.0}
+    assert len(spec["entries"]) == (8 if filename.startswith("H3_VBVR") else 6)
+    assert all(torch.equal(tensor, before[name]) for name, tensor in model.named_parameters())

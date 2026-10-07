@@ -1,4 +1,6 @@
 from types import SimpleNamespace
+from contextlib import contextmanager
+import runpy
 import sys
 
 import pytest
@@ -396,3 +398,128 @@ def test_failed_ordinary_merge_restores_previous_stack_on_retry(configured, monk
     h3_lora.set_active(model, "larry")
     assert model._lora_state["valid"]
     assert all(torch.equal(p, snapshot[key]) for key, p in model.named_parameters())
+
+
+def test_default_is_larry_v4_and_explicit_environment_setting_still_wins(monkeypatch):
+    monkeypatch.delenv("H3_LORA_DEFAULT", raising=False)
+    assert runpy.run_path(h3_lora.__file__)["DEFAULT_LORA"] == "larry_v4"
+    for choice in ("larry", "off"):
+        monkeypatch.setenv("H3_LORA_DEFAULT", choice)
+        assert runpy.run_path(h3_lora.__file__)["DEFAULT_LORA"] == choice
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_cuda_merge_precision_and_autocast_are_restored_even_on_failure(monkeypatch, fail):
+    calls = []
+
+    @contextmanager
+    def autocast(*, device_type, enabled):
+        calls.append((device_type, enabled))
+        yield
+        calls.append("exited")
+
+    monkeypatch.setattr(torch, "autocast", autocast)
+    backend = torch.backends.cuda.matmul
+    previous = backend.fp32_precision
+    try:
+        backend.fp32_precision = "tf32"
+        try:
+            with h3_lora._strict_cuda_matmul(True):
+                assert backend.fp32_precision == "ieee"
+                if fail:
+                    raise RuntimeError("simulated merge failure")
+        except RuntimeError as error:
+            assert fail and str(error) == "simulated merge failure"
+        assert backend.fp32_precision == "tf32"
+        assert calls[0] == ("cuda", False)
+        if not fail:
+            assert calls[-1] == "exited"
+    finally:
+        backend.fp32_precision = previous
+
+
+@pytest.mark.parametrize("bad_value", [None, float("nan"), float("inf"), -float("inf")])
+def test_cuda_dispatch_chunks_transfers_and_defers_finite_sync_with_mocked_device(monkeypatch, bad_value):
+    """Exercise CUDA dispatch with CPU-backed transfers; real CUDA coverage below is hardware-gated."""
+    original = torch.arange(21, dtype=torch.float32).reshape(7, 3).to(torch.bfloat16)
+    base = original.clone()
+    live = original.clone()
+    pointer = live.data_ptr()
+    a = torch.tensor([[0.25, 0.5, 0.75]])
+    b = torch.arange(7, dtype=torch.float32).reshape(7, 1)
+    if bad_value is not None:
+        a[0, 0] = bad_value
+    second_a, second_b = torch.ones_like(a), torch.ones_like(b)
+    transfers, boolean_reads = [], []
+    tensor_to, tensor_bool, tensor_ones = torch.Tensor.to, torch.Tensor.__bool__, torch.ones
+
+    class DeviceView:
+        device = torch.device("cuda")
+        dtype = live.dtype
+
+        def __getitem__(self, item):
+            return live[item]
+
+    def to_cpu_for_test(tensor, *args, **kwargs):
+        if kwargs.get("device") == torch.device("cuda"):
+            transfers.append((tuple(tensor.shape), kwargs.get("non_blocking")))
+            kwargs["device"] = torch.device("cpu")
+        return tensor_to(tensor, *args, **kwargs)
+
+    def ones_on_cpu(*args, **kwargs):
+        if kwargs.get("device") == torch.device("cuda"):
+            kwargs["device"] = torch.device("cpu")
+        return tensor_ones(*args, **kwargs)
+
+    def record_bool(tensor):
+        if tensor.dtype == torch.bool and tensor.ndim == 0:
+            boolean_reads.append(True)
+        return tensor_bool(tensor)
+
+    monkeypatch.setattr(h3_lora, "_ROWS_PER_CHUNK", 2)
+    monkeypatch.setattr(torch.Tensor, "to", to_cpu_for_test)
+    monkeypatch.setattr(torch.Tensor, "__bool__", record_bool)
+    monkeypatch.setattr(torch, "ones", ones_on_cpu)
+    updates = [((a, b), 0.5), ((second_a, second_b), -0.25)]
+    if bad_value is None:
+        h3_lora._merge_weight(DeviceView(), base, updates, "mock.weight")
+        expected = (original.float() + (b @ a) * 0.5 + (second_b @ second_a) * -0.25).to(live.dtype)
+        assert torch.equal(live, expected)
+    else:
+        with pytest.raises(ValueError, match="overflow"):
+            h3_lora._merge_weight(DeviceView(), base, updates, "mock.weight")
+    assert boolean_reads == [True]  # Four chunks, one target-level host synchronization.
+    assert transfers and all(non_blocking for _, non_blocking in transfers)
+    assert all(shape[0] <= 2 for shape, _ in transfers)  # Never transfer the complete 7-row base.
+    assert torch.equal(base, original) and live.data_ptr() == pointer
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a CUDA runtime and GPU")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_cuda_switches_restore_exact_base_with_stable_storage_and_custom_stack(configured, dtype):
+    model = TinyTransformer(dtype)
+    originals = {key: param.detach().clone() for key, param in model.named_parameters()}
+    h3_lora.apply_lora(model)
+    model.to("cuda")
+    pointers = {key: param.data_ptr() for key, param in model.named_parameters()}
+    ordinary = [adapter("first", ["left"], 0.5), adapter("second", ["left", "right"], -0.25)]
+    observed = {}
+    previous = torch.backends.cuda.matmul.fp32_precision
+    try:
+        torch.backends.cuda.matmul.fp32_precision = "tf32"
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            for name in ["larry_v4", "off", "lightx"] * 3:
+                h3_lora.set_active(model, name, custom_adapters=ordinary)
+                assert torch.backends.cuda.matmul.fp32_precision == "tf32"
+                assert torch.is_autocast_enabled("cuda")
+                current = {key: param.detach().cpu() for key, param in model.named_parameters()}
+                if name in observed:
+                    assert all(torch.equal(current[key], observed[name][key]) for key in current)
+                observed[name] = current
+            h3_lora.set_active(model, "off", custom_adapters=[])
+        for key, param in model.named_parameters():
+            assert torch.equal(param.cpu(), originals[key])
+            assert param.data_ptr() == pointers[key]
+            assert torch.equal(model._lora_state["base_weights"][key], originals[key])
+    finally:
+        torch.backends.cuda.matmul.fp32_precision = previous
