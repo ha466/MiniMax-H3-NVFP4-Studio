@@ -1,12 +1,13 @@
 """ZeroGPU AoTI for MiniMax-H3: one compiled `MiniMaxH3TransformerBlock` package, reused by all 50 blocks.
 
-Shared byte-identically by every MiniMax-H3 Space. A Space only calls `maybe_load()`; the rest is the build path.
+Call `maybe_load()` at startup and `invalidate_weights()` after changing an adapter.
 """
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
+from weakref import WeakSet
 
 AOTI = os.environ.get("H3_AOTI", "0") == "1"
 AOTI_REPO = os.environ.get("H3_AOTI_REPO", "multimodalart/minimax-h3-aoti")
@@ -27,7 +28,8 @@ BLOCK_CONTAINER = "transformer_blocks"
 # shape and is pinned by padding on both sides of the compile. Must match the package's `H3_AOTI_TEMB_ROWS`.
 TEMB_ROWS = int(os.environ.get("H3_AOTI_TEMB_ROWS", "4"))
 
-_LOADED: set[int] = set()
+_LOADED: WeakSet = WeakSet()
+_RUNTIME_STATUS = ("requested", "waiting for model initialization") if AOTI else ("off", "")
 
 
 def pad_temb(temb, rows: int = TEMB_ROWS):
@@ -69,20 +71,70 @@ def artifact_key() -> str | None:
     return f"{width()}/torch{torch_version}/sm{major}{minor}/{AOTI_SHAPE}"
 
 
-def status() -> str:
-    return (
-        f"AoTI **on** · `{AOTI_REPO}` ({AOTI_REPO_TYPE}) · shape `{AOTI_SHAPE}`"
-        if AOTI
-        else "AoTI **off** (`H3_AOTI=1` to load compiled blocks)"
+def _set_status(transformer, state: str, detail: str = "") -> None:
+    global _RUNTIME_STATUS
+
+    _RUNTIME_STATUS = (state, detail)
+    transformer._h3_aoti_status = _RUNTIME_STATUS
+
+
+def status(transformer=None) -> str:
+    """Report the loader's actual state, rather than just the requested environment setting."""
+    state, detail = getattr(transformer, "_h3_aoti_status", _RUNTIME_STATUS)
+    if state == "off":
+        return "AoTI **off** (`H3_AOTI=1` to load compiled blocks)"
+    if state == "fallback":
+        return f"AoTI **eager fallback** · {detail}"
+    if state == "on":
+        return f"AoTI **on** · `{AOTI_REPO}` ({AOTI_REPO_TYPE}) · shape `{AOTI_SHAPE}`"
+    return f"AoTI **{state}** · {detail}"
+
+
+def _tensor_signature(tensor):
+    # Tensor subclasses may not expose a storage pointer themselves. Track their underlying tensors (for example
+    # quantized data and scales) as well as the wrapper, without materializing or copying any weight data.
+    if hasattr(tensor, "__tensor_flatten__"):
+        names, _ = tensor.__tensor_flatten__()
+        storage = tuple((name, _tensor_signature(getattr(tensor, name))) for name in names)
+    else:
+        storage = tensor.data_ptr()
+    try:
+        version = tensor._version
+    except RuntimeError:  # Tensors created in inference_mode have no version counter.
+        version = None
+    return (id(tensor), storage, tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype, tensor.device, version)
+
+
+def _weight_signature(block):
+    return tuple(
+        (kind, name, _tensor_signature(tensor))
+        for kind, tensors in (("parameter", block.named_parameters()), ("buffer", block.named_buffers()))
+        for name, tensor in tensors
     )
 
 
+def invalidate_weights(transformer) -> int:
+    """Drop cached bindings after a successful weight update; safe when AoTI is disabled.
+
+    Call while generation is idle, under the same lock as the weight update. The next forward constructs a new
+    state_dict so Spaces sees a new binding identity, even for in-place updates to existing parameter storage.
+    """
+    invalidated = 0
+    for block in getattr(transformer, BLOCK_CONTAINER, ()):
+        bound = getattr(block, "_h3_aoti_binding", None)
+        if bound:
+            bound.clear()
+            invalidated += 1
+    return invalidated
+
+
 def patch_blocks(transformer, package_dir) -> None:
-    """Point all 50 blocks at the one compiled package, binding each block's own weights on its first call.
+    """Point all blocks at one compiled package, refreshing bindings whenever live weights change.
 
     `spaces.aoti_load_from_package_dir` with two changes. Weights are read on the first forward rather than at patch
-    time, because this runs at startup and `Module.to` later rebinds `param.data` to fresh CUDA tensors. And `temb` is
-    padded to the height the package was exported with — see `TEMB_ROWS`.
+    time, because this runs at startup and `Module.to` later rebinds `param.data` to fresh CUDA tensors. A metadata
+    signature also catches later device moves, replaced Parameters/buffers, and in-place updates. Unchanged weights
+    keep their existing state_dict; no large tensors are copied on a denoising step. `temb` is padded to `TEMB_ROWS`.
     """
     from spaces.zero.torch.aoti import LazyAOTIModel, _shallow_clone_module
     from torch._functorch._aot_autograd.subclass_parametrization import unwrap_tensor_subclass_parameters
@@ -93,24 +145,39 @@ def patch_blocks(transformer, package_dir) -> None:
         from spaces_constant_binding_patch import apply_spaces_constant_binding_patch
 
         apply_spaces_constant_binding_patch()
-    except ImportError:
-        print("[h3-aoti] spaces_constant_binding_patch.py is missing; an unbindable constant would segfault", flush=True)
+    except ImportError as error:
+        raise RuntimeError("constant binding guard is unavailable; refusing unsafe AoTI loading") from error
 
     model = LazyAOTIModel(Path(package_dir) / "submodules" / BLOCK_CONTAINER / "package.pt2")
 
+    patches = []
     for block in getattr(transformer, BLOCK_CONTAINER):
         bound: dict = {}
 
         def forward(hidden_states, temb, *rest, _block=block, _bound=bound):
-            first = not _bound
-            if first:
-                clone = _shallow_clone_module(_block)
-                unwrap_tensor_subclass_parameters(clone)
-                _bound["weights"] = clone.state_dict()
-            return model(_bound["weights"], first, hidden_states, pad_temb(temb), *rest)
+            try:
+                signature = _weight_signature(_block)
+                refresh = not _bound or signature != _bound["signature"]
+                if refresh:
+                    clone = _shallow_clone_module(_block)
+                    unwrap_tensor_subclass_parameters(clone)
+                    weights = clone.state_dict()
+                    _bound.update(weights=weights, signature=signature)
+                result = model(_bound["weights"], refresh, hidden_states, pad_temb(temb), *rest)
+            except Exception as error:
+                _bound.clear()
+                _set_status(transformer, "error", f"compiled execution failed ({type(error).__name__}: {error})")
+                raise
+            _set_status(transformer, "on")
+            return result
 
+        patches.append((block, forward, bound))
+
+    for block, forward, bound in patches:
         block.forward = forward
-    print(f"[h3-aoti] {len(getattr(transformer, BLOCK_CONTAINER))} blocks patched (temb padded to {TEMB_ROWS})", flush=True)
+        block._h3_aoti_binding = bound
+    _set_status(transformer, "ready", "compiled blocks installed; awaiting first successful execution")
+    print(f"[h3-aoti] {len(patches)} blocks patched (temb padded to {TEMB_ROWS})", flush=True)
 
 
 def maybe_load(transformer) -> None:
@@ -120,37 +187,48 @@ def maybe_load(transformer) -> None:
     helpers, no published package — falls back to eager with one line rather than raising or segfaulting. Nothing here
     touches a GPU: the download is CPU work and the `.pt2` is not opened until the first forward.
     """
-    if not AOTI or id(transformer) in _LOADED:
+    if transformer in _LOADED:
         return
+    if not AOTI:
+        _set_status(transformer, "off")
+        return
+
+    def fallback(reason):
+        _set_status(transformer, "fallback", reason)
+        print(f"[h3-aoti] {reason}; running eager", flush=True)
 
     key = artifact_key()
     if key is None:
-        print("[h3-aoti] no CUDA device visible; running eager", flush=True)
+        fallback("no CUDA device visible")
         return
     if key != AOTI_KEY:
-        print(f"[h3-aoti] this card wants `{key}`, only `{AOTI_KEY}` is published; running eager", flush=True)
+        fallback(f"this card wants `{key}`, configured package is `{AOTI_KEY}`")
         return
 
     try:
         from huggingface_hub import snapshot_download
         from spaces.zero.torch.aoti import LazyAOTIModel  # noqa: F401
     except Exception as error:
-        print(f"[h3-aoti] no AoTI loader here ({type(error).__name__}: {error}); running eager", flush=True)
+        fallback(f"no AoTI loader here ({type(error).__name__}: {error})")
         return
 
     print(f"[h3-aoti] loading {AOTI_REPO}:{key} ...", flush=True)
     try:
         local = snapshot_download(repo_id=AOTI_REPO, repo_type=AOTI_REPO_TYPE, allow_patterns=f"{key}/package/*")
     except Exception as error:
-        print(f"[h3-aoti] {AOTI_REPO}:{key} unreachable ({type(error).__name__}: {error}); running eager", flush=True)
+        fallback(f"{AOTI_REPO}:{key} unreachable ({type(error).__name__}: {error})")
         return
     package_dir = Path(local) / key / "package"
-    if not package_dir.is_dir():
-        print(f"[h3-aoti] no package at `{AOTI_REPO}:{key}/package`; running eager", flush=True)
+    if not (package_dir / "submodules" / BLOCK_CONTAINER / "package.pt2").is_file():
+        fallback(f"no block package at `{AOTI_REPO}:{key}/package`")
         return
 
-    patch_blocks(transformer, package_dir)
-    _LOADED.add(id(transformer))
+    try:
+        patch_blocks(transformer, package_dir)
+    except Exception as error:
+        fallback(f"could not install compiled blocks ({type(error).__name__}: {error})")
+        return
+    _LOADED.add(transformer)
     print(f"[h3-aoti] compiled blocks in place (temb padded to {TEMB_ROWS} rows)", flush=True)
 
 

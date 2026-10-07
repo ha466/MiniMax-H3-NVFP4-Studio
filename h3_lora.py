@@ -1,12 +1,11 @@
-"""Turbo LoRA support for the diffusers MiniMax-H3 transformer: two 4-step LoRAs, one fold mechanism.
+"""Turbo LoRAs merged from immutable original weights, without cumulative rounding drift.
 
-Both LoRAs are applied by folding `scale * (lora_B @ lora_A)` into the bf16 weights rather than as runtime wrappers,
-because the AoTI block package (`h3_aoti`) reads each block's live weights and a wrapper module would be invisible
-to it. Deltas are computed in float32 and round once on the way back into bf16. The low-rank factors of every loaded
-LoRA stay resident, so the active one can be switched per request (`set_active`) — unfold the old, fold the new, in
-place, through one bf16 rounding.
+Original CPU tensors are retained before the first merge. CPU live parameters get separate storage once, at
+startup, before AoTI is installed. Keeping the originals preserves safetensors mappings when the loader uses
+them; otherwise their storage consumes ordinary host RAM. Subsequent switches always compute base + delta and
+copy into the live parameters. No rounded update is subtracted, and switching off restores the original bits.
 
-The two supported LoRAs ship in different layouts:
+The adapters use two weight layouts:
 
 * `larry` (`larryvrh/MiniMax-H3-Turbo-Lora`) targets the *reference* (ComfyUI) module tree — `blocks.N.attn.qkv_proj`,
   `blocks.N.mlp.fc1`, `token_refiner.blocks.N`, `final_layer.adaln_proj.linear` — with `alpha == rank` (scale 1).
@@ -21,25 +20,30 @@ The two supported LoRAs ship in different layouts:
   `transformer_blocks.N.attn.to_q.lora_A.default.weight` and friends — rank 128, `alpha == 8`, so the fold scale is
   `8 / 128 = 0.0625` (matching `set_adapters(weights=1.0)` in their inference script). Keys map name-for-name.
 
-`H3_LORA` selects the larry file (`off` skips loading it), `H3_LIGHTX=off` skips lightx, `H3_LORA_DEFAULT` picks
-which set starts folded, and `H3_LORA_STRENGTH` is the larry card's sharpness/artifact dial.
+`larry_v4` uses the same reference layout as `larry`. `H3_LORA` and `H3_LORA_V4` select their files (`off` skips
+loading either one), `H3_LIGHTX=off` skips lightx, and `H3_LORA_DEFAULT` selects the initial set or `off`.
 """
 
 from __future__ import annotations
 
+import math
 import os
+import time
 
 import torch
 
 LARRY_REPO = os.environ.get("H3_LORA_REPO", "larryvrh/MiniMax-H3-Turbo-Lora")
 # The recommended default per the model card: ckpt850 EMA (final checkpoint of the round, sharp at 4 steps).
 LARRY_FILE = os.environ.get("H3_LORA", "minimax_h3_turbo_4step_ema_ckpt850.safetensors")
+LARRY_V4_FILE = os.environ.get("H3_LORA_V4", "minimax_h3_turbo_v4_step600_ema.safetensors")
 LIGHTX_REPO = os.environ.get("H3_LIGHTX_REPO", "lightx2v/Minimax-h3-Turbo")
 LIGHTX_FILE = os.environ.get("H3_LIGHTX_FILE", "minimax_h3_fl2v_turbo_4step_v0.1.safetensors")
 LIGHTX_ALPHA = 8
 # The card's sharpness/artifact dial for the larry LoRA: >1 against blurry ghosting/smear, <1 against grain.
 LARRY_STRENGTH = float(os.environ.get("H3_LORA_STRENGTH", "1.0"))
+LARRY_V4_STRENGTH = float(os.environ.get("H3_LORA_V4_STRENGTH", "1.0"))
 DEFAULT_LORA = os.environ.get("H3_LORA_DEFAULT", "larry")
+_ROWS_PER_CHUNK = 512
 
 
 def _larry_targets(name: str, b: torch.Tensor, inner_dim: int) -> list[tuple[str, torch.Tensor]]:
@@ -69,11 +73,11 @@ def _larry_targets(name: str, b: torch.Tensor, inner_dim: int) -> list[tuple[str
     return [(target + ".weight", b)]
 
 
-def _load_larry(inner_dim: int) -> dict:
+def _load_larry(inner_dim: int, filename=LARRY_FILE, strength=LARRY_STRENGTH, display_name="Larry v1 (ckpt850 EMA)") -> dict:
     from huggingface_hub import hf_hub_download
     from safetensors.torch import load_file
 
-    lora = load_file(hf_hub_download(LARRY_REPO, LARRY_FILE))
+    lora = load_file(hf_hub_download(LARRY_REPO, filename))
     bases = sorted({key.rsplit(".lora_", 1)[0] for key in lora})
     entries = []
     for name in bases:
@@ -81,8 +85,10 @@ def _load_larry(inner_dim: int) -> dict:
         b = lora[f"{name}.lora_B.weight"]
         entries.extend((key, a, b_part) for key, b_part in _larry_targets(name, b, inner_dim))
     return {
-        "label": f"{LARRY_REPO}/{LARRY_FILE}",
-        "scale": LARRY_STRENGTH,  # alpha == rank, so the base scale is 1
+        "label": f"{LARRY_REPO}/{filename}",
+        "display_name": display_name,
+        "steps": 6,
+        "scale": strength,  # alpha == rank in both Larry files
         "entries": entries,
     }
 
@@ -100,18 +106,75 @@ def _load_lightx() -> dict:
     entries = [(f"{name}.weight", lora[f"{name}{suffix_a}"], lora[f"{name}{suffix_b}"]) for name in bases]
     return {
         "label": f"{LIGHTX_REPO}/{LIGHTX_FILE}",
+        "display_name": "LightX (4-step)",
+        "steps": 4,
         "scale": LIGHTX_ALPHA / ranks.pop(),
         "entries": entries,
     }
 
 
-def _apply(entries, params, sign: float) -> None:
-    for key, a, b in entries:
-        param = params.get(key)
-        if param is None:
-            raise KeyError(f"LoRA target `{key}` not found in the transformer")
-        delta = sign * (b.to(torch.float32) @ a.to(torch.float32))
-        param.data = (param.data.float() + delta.to(param.device)).to(param.dtype)
+def _prepare_sets(sets, params) -> set[str]:
+    """Validate every adapter before changing any model parameter."""
+    targets = set()
+    for name, spec in sets.items():
+        if not math.isfinite(spec["scale"]):
+            raise ValueError(f"LoRA `{name}` strength must be finite")
+        updates = {}
+        for key, a, b in spec["entries"]:
+            param = params.get(key)
+            if param is None:
+                raise KeyError(f"LoRA target `{key}` not found in the transformer")
+            if key in updates:
+                raise ValueError(f"Duplicate LoRA target `{key}` in `{name}`")
+            if (param.ndim != 2 or a.ndim != 2 or b.ndim != 2 or a.shape[0] != b.shape[1]
+                    or tuple(param.shape) != (b.shape[0], a.shape[1])):
+                raise ValueError(f"LoRA `{name}` shape mismatch for `{key}`")
+            if not param.is_floating_point() or param.device.type == "meta":
+                raise ValueError(f"LoRA target `{key}` must be a materialized floating-point parameter")
+            updates[key] = (a, b)
+        if not updates:
+            raise ValueError(f"LoRA `{name}` contains no updates")
+        spec["updates"] = updates
+        targets.update(updates)
+    return targets
+
+
+@torch.no_grad()
+def _capture_originals(params, targets):
+    """Separate originals from live storage once, before any merge or AoTI binding."""
+    originals = {}
+    for key in sorted(targets):
+        param = params[key]
+        if param.device.type == "cpu":
+            original = param.detach()
+            # Keep the loader's original storage (often a clean file mapping). Only live weights are copied.
+            param.data = param.detach().clone()
+        else:
+            original = param.detach().to(device="cpu", copy=True)
+        originals[key] = original
+    return originals
+
+
+@torch.no_grad()
+def _write_from_originals(state, params, name, targets):
+    spec = state["sets"].get(name)
+    updates = spec["updates"] if spec else {}
+    for key in sorted(targets):
+        param, base = params[key], state["base_weights"][key]
+        if tuple(param.shape) != tuple(base.shape) or param.dtype != base.dtype:
+            raise ValueError(f"LoRA target `{key}` changed shape or dtype after initialization")
+        if key not in updates:
+            param.copy_(base)
+            continue
+        a, b = updates[key]
+        a32 = a.to(device="cpu", dtype=torch.float32)
+        # Bound temporary FP32 memory to a few rows, rather than allocating a full dense delta.
+        for start in range(0, base.shape[0], _ROWS_PER_CHUNK):
+            stop = start + _ROWS_PER_CHUNK
+            delta = b[start:stop].to(device="cpu", dtype=torch.float32) @ a32
+            # Out-of-place addition is essential: base.float() aliases base when its dtype already is FP32.
+            merged = base[start:stop].float() + delta * spec["scale"]
+            param[start:stop].copy_(merged.to(dtype=param.dtype))
 
 
 def available() -> list[str]:
@@ -124,46 +187,90 @@ _PIPE_TRANSFORMER = None
 
 
 def apply_lora(transformer) -> str | None:
-    """Load every enabled LoRA set, fold the default one into `transformer`, and stash the factors for per-request
-    switching. Returns a status line, or `None` when everything is disabled."""
+    """Load enabled adapters and retain the original weights once. Called before installing AoTI."""
     global _PIPE_TRANSFORMER
     _PIPE_TRANSFORMER = transformer
+    if getattr(transformer, "_lora_state", None) is not None:
+        state = transformer._lora_state
+        if not state["valid"] or state["status"] is None:
+            raise RuntimeError("LoRA initialization or switching did not complete; reload the model before initialization")
+        return state["status"]
 
     inner_dim = transformer.config.num_attention_heads * transformer.config.attention_head_dim
     sets = {}
     if LARRY_FILE.lower() not in ("", "off", "none"):
-        sets["larry"] = _load_larry(inner_dim)
+        sets["larry"] = _load_larry(inner_dim, LARRY_FILE, LARRY_STRENGTH)
+    if LARRY_V4_FILE.lower() not in ("", "off", "none"):
+        sets["larry_v4"] = _load_larry(inner_dim, LARRY_V4_FILE, LARRY_V4_STRENGTH, "Larry v4 (step600 EMA)")
     if os.environ.get("H3_LIGHTX", "on").lower() not in ("", "off", "none"):
         sets["lightx"] = _load_lightx()
     if not sets:
         return None
 
-    active = DEFAULT_LORA if DEFAULT_LORA in sets else sorted(sets)[0]
+    active = DEFAULT_LORA if DEFAULT_LORA in sets or DEFAULT_LORA == "off" else next(iter(sets))
     params = dict(transformer.named_parameters())
-    _apply(sets[active]["entries"], params, sets[active]["scale"])
-    transformer._lora_state = {"active": active, "sets": sets}
-    return (
+    targets = _prepare_sets(sets, params)
+    originals = _capture_originals(params, targets)
+    state = {"active": "off", "sets": sets, "base_weights": originals, "valid": True, "status": None,
+             "base_bytes": sum(value.numel() * value.element_size() for value in originals.values()),
+             "merge_seconds": None}
+    transformer._lora_state = state
+    started = time.perf_counter()
+    set_active(transformer, active)
+    if active != "off":
+        state["merge_seconds"] = time.perf_counter() - started
+    state["status"] = (
         f"LoRAs loaded: "
         + ", ".join(f"`{name}` ({spec['label']}, {len(spec['entries'])} weights)" for name, spec in sets.items())
-        + f" · active `{active}`"
+        + f" · startup `{active}`"
     )
+    return state["status"]
+
+
+def switch_time_allowance(transformer) -> int:
+    """Conservative GPU-booking allowance; parent state cannot tell which LoRA a worker currently holds."""
+    state = getattr(transformer, "_lora_state", None)
+    if not state or not state["sets"]:
+        return 0
+    override = os.environ.get("H3_LORA_SWITCH_SECONDS")
+    if override is not None:
+        seconds = float(override)
+        if not math.isfinite(seconds) or seconds < 0:
+            raise ValueError("H3_LORA_SWITCH_SECONDS must be a finite non-negative number")
+        return math.ceil(seconds)
+    elapsed = state["merge_seconds"]
+    if elapsed is None:
+        return 120  # Startup selected off, so no merge has been measured.
+    return max(60, math.ceil(1.5 * elapsed + state["base_bytes"] / 2e9 + 15))
 
 
 def set_active(transformer, name: str) -> str:
-    """Switch the folded LoRA in place. No-op when the state already matches. Returns the active set."""
+    """Rebuild from the original base; the caller must serialize the entire switch + inference transaction."""
     state = getattr(transformer, "_lora_state", None)
     if state is None:
+        if name != "off":
+            raise ValueError(f"LoRA `{name}` is not loaded")
         return "off"
-    name = name if name in state["sets"] else "off"
-    if state["active"] == name:
+    if name != "off" and name not in state["sets"]:
+        raise ValueError(f"LoRA `{name}` is not loaded")
+    if state["active"] == name and state["valid"]:
         return name
     params = dict(transformer.named_parameters())
-    if state["active"] != "off":
-        old = state["sets"][state["active"]]
-        _apply(old["entries"], params, -old["scale"])
-    if name != "off":
-        _apply(state["sets"][name]["entries"], params, state["sets"][name]["scale"])
-    state["active"] = name
+    if state["valid"]:
+        old = state["sets"].get(state["active"], {})
+        new = state["sets"].get(name, {})
+        targets = set(old.get("updates", {})) | set(new.get("updates", {}))
+    else:
+        # A failed copy can leave only part of the previous switch written. Rebuild every target on retry.
+        targets = set(state["base_weights"])
+    state["valid"] = False
+    try:
+        _write_from_originals(state, params, name, targets)
+    finally:
+        import h3_aoti
+
+        h3_aoti.invalidate_weights(transformer)
+    state["active"], state["valid"] = name, True
     return name
 
 

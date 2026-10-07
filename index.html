@@ -211,7 +211,7 @@
 <body>
 
 <header>
-  <div class="logo">MiniMax-<b>H3</b> Studio<span>video + synchronized soundtrack · 4-step turbo</span></div>
+  <div class="logo">MiniMax-<b>H3</b> Studio<span>video + synchronized soundtrack · turbo LoRA</span></div>
   <div class="links">
     <div id="status-pill"><span id="status-dot"></span><span id="status-text">connecting…</span></div>
     <a href="https://huggingface.co/MiniMaxAI/MiniMax-H3" target="_blank" rel="noopener">model</a>
@@ -312,19 +312,21 @@ fetch("/studio-config").then(r => r.json()).then(cfg => {
   $("duration").min = cfg.min_duration; $("duration").max = cfg.max_duration;
 
   const loraSel = $("lora");
-  for (const [value, spec] of Object.entries(cfg.loras || { larry: { label: "larry", steps: 6 } })) {
+  for (const [value, spec] of Object.entries(cfg.loras)) {
     const o = document.createElement("option");
     o.value = value;
-    o.textContent = value === "off" ? "off (base model)" : value;
-    o.title = spec.label;
+    o.textContent = spec.label;
+    o.title = spec.source || spec.label;
     if (value === cfg.default_lora) o.selected = true;
     loraSel.appendChild(o);
   }
   // Each LoRA has a design point: suggest it on switch (the slider stays free).
-  loraSel.addEventListener("change", () => {
-    const spec = (cfg.loras || {})[loraSel.value];
+  const suggestSteps = () => {
+    const spec = cfg.loras[loraSel.value];
     if (spec && spec.steps) { $("steps").value = spec.steps; $("steps-out").textContent = spec.steps; }
-  });
+  };
+  loraSel.addEventListener("change", suggestSteps);
+  suggestSteps();
 });
 
 async function pollStatus() {

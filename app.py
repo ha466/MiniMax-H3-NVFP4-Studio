@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import threading
 import time
 import traceback
 from functools import cache
@@ -20,7 +21,7 @@ CONDITIONER_SPACE = os.environ.get("H3_CONDITIONER", "multimodalart/qwen3vl-cond
 # `pack` places the transformer at startup, `lazy` moves everything on the first GPU call, `offload` hands placement to
 # `ComponentsManager.enable_auto_cpu_offload`.
 PLACEMENT = os.environ.get("H3_PLACEMENT", "pack").lower()
-# cuDNN's fused attention is 10-20% faster than the SDPA default on this pool and needs nothing installed.
+# cuDNN's fused attention is the default backend; performance depends on the GPU and request shape.
 ATTENTION = os.environ.get("H3_ATTENTION", "_native_cudnn").lower()
 GPU_SIZE = os.environ.get("H3_GPU_SIZE", "xlarge")
 
@@ -78,6 +79,7 @@ MANAGER = None
 LOAD_ERROR: str | None = None
 LOADED_IN: float | None = None
 LORA_STATUS: str | None = None
+_MODEL_LOCK = threading.RLock()
 
 
 def status() -> str:
@@ -88,8 +90,8 @@ def status() -> str:
     import h3_aoti
 
     return (
-        f"Ready · transformer + VAEs **bfloat16, unquantized** · placement `{PLACEMENT}` · attention `{ATTENTION}` · "
-        f"{h3_aoti.status()} · {LORA_STATUS or 'no LoRA'} · loaded in {LOADED_IN:.0f}s · "
+        f"Ready · transformer **bfloat16** + VAEs **float32**, unquantized · placement `{PLACEMENT}` · attention `{ATTENTION}` · "
+        f"{h3_aoti.status(PIPE.transformer)} · {LORA_STATUS or 'no LoRA'} · loaded in {LOADED_IN:.0f}s · "
         f"conditioner `{CONDITIONER_SPACE}`"
     )
 
@@ -120,8 +122,8 @@ def load_models() -> str | None:
         pipe = blocks.init_pipeline(MODEL_REPO, components_manager=manager, collection="h3")
         pipe.load_components(dtype=torch.bfloat16)
 
-        # Fold the 4-step Turbo LoRA into the bf16 weights before AoTI packages the blocks, so the compiled forward
-        # reads weights that already carry the update. `H3_LORA=off` disables.
+        # Load the enabled Turbo LoRAs and rebuild the selected weights from an immutable base before AoTI patches
+        # the blocks. Each LoRA family has its own loading switch; H3_LORA_DEFAULT selects the startup state.
         import h3_lora
 
         LORA_STATUS = h3_lora.apply_lora(pipe.transformer)
@@ -213,8 +215,8 @@ def encode_remote(prompt, image_path, last_image_path, canvas, num_frames, rewri
         return handle.get_tensor("prompt_embeds"), handle.get_tensor("text_token_tags"), metadata, plan
 
 
-# Seconds of GPU one request needs, from the packed video rows it is about to denoise: linear in the rows for the
-# matmuls, quadratic for the attention, against the AoTI block package this Space runs.
+# Estimated GPU booking duration from the packed video rows: linear for the matmuls and quadratic for attention.
+# These historical coefficients are a scheduling estimate, not an inference-time guarantee; AoTI is optional.
 _DUR_B, _DUR_C = 1.1745e-4, 3.8396e-9
 # The two resident decoders and the mux, which scale with the output rather than with the step count.
 _DECODE_BASE, _DECODE_PER_DEFAULT_CANVAS, _DEFAULT_CANVAS_PIXELS = 15, 15, 960 * 544 * 124
@@ -223,17 +225,26 @@ _PLACEMENT_ALLOWANCE, _PAD = 12, 10
 
 
 def get_duration(prompt_embeds, text_token_tags, image, last_image, height, width, num_frames, steps, seed, lora="larry", *a, **k):
+    import h3_lora
+
     height, width, num_frames, steps = int(height), int(width), int(num_frames), int(steps)
     latent_frames = (num_frames - LATENTS_PER_CHUNK) // FRAMES_PER_CHUNK * LATENTS_PER_CHUNK + 2
     patches = (height // 32) * (width // 32)
     rows = latent_frames * patches + (int(image is not None) + int(last_image is not None)) * patches
     denoise = steps * (_DUR_B * rows + _DUR_C * rows**2)
     decode = _DECODE_BASE + _DECODE_PER_DEFAULT_CANVAS * (height * width * num_frames) / _DEFAULT_CANVAS_PIXELS
-    return max(60, int(denoise + decode) + _PLACEMENT_ALLOWANCE + _PAD)
+    switch = h3_lora.switch_time_allowance(getattr(PIPE, "transformer", None))
+    return max(60, int(denoise + decode) + _PLACEMENT_ALLOWANCE + _PAD + switch)
 
 
 @spaces.GPU(duration=get_duration, size=GPU_SIZE)
 def _generate(prompt_embeds, text_token_tags, image, last_image, height, width, num_frames, steps, seed, lora="larry"):
+    # One shared transformer: a switch must not race another request's denoising loop.
+    with _MODEL_LOCK:
+        return _generate_locked(prompt_embeds, text_token_tags, image, last_image, height, width, num_frames, steps, seed, lora)
+
+
+def _generate_locked(prompt_embeds, text_token_tags, image, last_image, height, width, num_frames, steps, seed, lora="larry"):
     """The only thing on GPU time: the packed-sequence denoise loop and the two decoders.
     Only the three generated outputs come back — a `@spaces.GPU` return crosses a process boundary by pickling, and
     the full `PipelineState` still holds the packed latents, the rotary grid and the row indices on the card.
@@ -242,8 +253,8 @@ def _generate(prompt_embeds, text_token_tags, image, last_image, height, width, 
 
     import h3_lora
 
-    # Fold the requested LoRA in place (a no-op when the state already matches). AoTI blocks read the same
-    # live storage, so the compiled forward carries the switch too.
+    # Rebuild the requested LoRA from the original base in place (a no-op when the state already matches).
+    # The live parameter storage stays stable, including for compiled AoTI blocks.
     active_lora = h3_lora.set_active(PIPE.transformer, lora)
 
     if PLACEMENT == "lazy":
@@ -301,10 +312,12 @@ def _fit_keyframe(image_path, current_canvas):
 
 
 def _resolve_lora(lora, use_lora) -> str:
-    """`lora` (`larry` / `lightx` / `off`) wins; the legacy `use_lora` bool maps onto `larry` / `off`."""
-    if isinstance(lora, str) and lora in ("larry", "lightx", "off"):
-        return lora
-    return "larry" if use_lora else "off"
+    """An explicit LoRA wins; an empty value preserves the legacy `use_lora` mapping to `larry` / `off`."""
+    if not lora:
+        return "larry" if use_lora else "off"
+    if lora not in ("larry", "larry_v4", "lightx", "off"):
+        raise ValueError("lora must be one of: larry, larry_v4, lightx, off")
+    return lora
 
 
 def generate(prompt, image_path=None, last_image_path=None, canvas=DEFAULT_CANVAS, duration=5, steps=6, seed=42, upsample=False, use_lora=True, lora="", ip_token=None):
@@ -315,7 +328,7 @@ def generate(prompt, image_path=None, last_image_path=None, canvas=DEFAULT_CANVA
         raise Exception("The denoiser is still loading.")
     if not prompt or not prompt.strip():
         raise Exception("MiniMax-H3 always takes a prompt, keyframes or not.")
-    
+
     from PIL import Image, ImageOps
 
     from diffusers.utils import encode_video
@@ -389,8 +402,8 @@ def _generate_api(prompt: str, image_path: FileData | None = None, last_image_pa
                   canvas: str = DEFAULT_CANVAS, duration: float = 5, steps: int = 6, seed: float = 42,
                   upsample: bool = False, use_lora: bool = True, lora: str = "", request: Request = None) -> tuple[FileData, str, str]:
     """Generate a video with a synchronized soundtrack. Returns (video, report, refined prompt).
-    `lora` selects the turbo LoRA: `larry` (default), `lightx`, or `off`. The legacy `use_lora` bool still works
-    when `lora` is empty.
+    `lora` selects the turbo LoRA: `larry` (default), `larry_v4`, `lightx`, or `off`. The legacy `use_lora` bool
+    still works when `lora` is empty. `steps` is honored as supplied; `/studio-config` lists suggested values.
     """
     # `request` is injected by the event system, not an API input; its x-ip-token bills the conditioner to the caller.
     ip_token = request.headers.get("x-ip-token") if request is not None else None
@@ -419,10 +432,10 @@ def studio_config():
         # The LoRA dropdown: value -> {label, suggested steps}.
         "loras": {
             **{
-                name: {"label": spec["label"], "steps": {"larry": 6, "lightx": 4}.get(name, 6)}
+                name: {"label": spec["display_name"], "source": spec["label"], "steps": spec["steps"]}
                 for name, spec in sets.items()
             },
-            "off": {"label": "off (base model)", "steps": 28},
+            "off": {"label": "Off (base model)", "steps": 28},
         },
         "default_lora": state["active"] if state else "off",
     }
@@ -441,5 +454,4 @@ load_models()
 
 if __name__ == "__main__":
     # allowed_paths: the /gradio_api/file= route only serves whitelisted directories.
-    app.launch(show_error=True, allowed_paths=[OUTPUT_DIR])
-    app.launch(server_name="0.0.0.0", server_port=7860)
+    app.launch(show_error=True, allowed_paths=[OUTPUT_DIR], server_name="0.0.0.0", server_port=7860)
