@@ -238,7 +238,9 @@ That is about **146.5 GB** before overhead, very close to a 150 GB quota. The ba
 checkpoint but does not promise lower disk usage or that this configuration fits every Space. Check the actual
 storage quota, startup RAM and peak usage for the selected placement and adapter set.
 
-`lazy` moves the whole pipeline on the first GPU call. `offload` delegates placement to
+`lazy` moves the transformer before merging adapters on the first GPU call. Both `lazy` and `pack` then enqueue
+the two VAE transfers before synchronizing, avoiding a host synchronization after each parameter copy.
+`offload` delegates placement to
 `ComponentsManager.enable_auto_cpu_offload`; the app also arms hooks for direct VAE `encode()` and `decode()` calls. Their
 performance and memory costs differ. Startup loading and remote conditioning happen outside this Space's GPU
 booking. Placement, adapter switching, denoising and decoding happen within `_generate`'s booking; MP4 encoding
@@ -246,12 +248,15 @@ happens afterwards.
 
 The `@spaces.GPU` duration is calculated by `get_duration()` from canvas size, aligned frame count, keyframes,
 text tokens, generated audio, reference rows and step count, with reference-encoding/decode/placement margins and a 60-second
-minimum. Loaded adapters add a switch allowance:
+minimum. Loaded adapters add a switch allowance. For `pack` and `lazy`, the estimate uses CUDA transfer volume,
+low-rank matrix-product work and target scheduling overhead, with a 60-second minimum. Slow CPU startup merges
+do not inflate this CUDA estimate. The CPU/offload path retains the measured startup estimate:
 `max(60, ceil(1.5 * startup_merge_seconds * (1 + ordinary_count) + base_bytes / 2e9 + 15))`, or
-`120 * (1 + ordinary_count)` seconds when no startup merge was measured. `ordinary_count` conservatively includes
-the requested or currently known ordinary stack. Every request with adapters reserves this margin because the parent process cannot
-reliably infer which adapter a GPU worker holds. `H3_LORA_SWITCH_SECONDS` can override the margin with a finite,
+`120 * (1 + ordinary_count)` seconds when no startup merge was measured. Every request with adapters reserves
+a margin because the parent process cannot reliably infer which adapter a GPU worker holds.
+`H3_LORA_SWITCH_SECONDS` can override the margin with a finite,
 non-negative number of seconds. It affects the requested GPU booking and therefore quota availability.
+Logs report the requested wall-clock seconds; ZeroGPU accounts for `xlarge` at twice that duration when checking quota.
 There is no `H3_GPU_DURATION` setting in the current app. These are scheduling estimates, especially sensitive
 to placement, storage, CPU speed and whether AoTI is active; they do not guarantee a completion time.
 
@@ -313,7 +318,7 @@ canvas labels and image preparation.
 | `H3_LIGHTX_REPO` | `lightx2v/Minimax-h3-Turbo` | LightX repository. |
 | `H3_LIGHTX_FILE` | `minimax_h3_fl2v_turbo_4step_v0.1.safetensors` | LightX checkpoint. |
 | `H3_LORA_DEFAULT` | `larry_v4` | Startup selection among loaded adapters or `off`; matching this selection avoids a request-time merge. |
-| `H3_LORA_SWITCH_SECONDS` | Estimated from startup merge | Optional non-negative GPU booking margin for adapter switching; see above. |
+| `H3_LORA_SWITCH_SECONDS` | Estimated by merge device | Optional non-negative GPU booking margin for adapter switching; see above. |
 | `H3_CUSTOM_LORA_MAX_FILE_BYTES` | `2147483648` (2 GiB) | Maximum downloaded ordinary-LoRA file size. |
 | `H3_CUSTOM_LORA_MAX_STACK_BYTES` | `4294967296` (4 GiB) | Maximum combined ordinary-LoRA tensor budget. |
 | `H3_CUSTOM_LORA_CACHE_BYTES` | `2147483648` (2 GiB) | CPU LRU cache budget; excludes active stacks, base weights and worker memory. |

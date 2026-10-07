@@ -243,6 +243,71 @@ def test_switch_allowance_covers_an_ordinary_only_stack(monkeypatch):
     assert h3_lora.switch_time_allowance(SimpleNamespace(), [{}]) == 240
 
 
+@pytest.fixture
+def large_merge_metadata():
+    """60 GiB of model shapes and realistic rank-128 factors, with zero allocated model storage."""
+    weight = torch.empty((12288, 8192), device="meta", dtype=torch.bfloat16)
+    a = torch.empty((128, 8192), device="meta", dtype=torch.bfloat16)
+    b = torch.empty((12288, 128), device="meta", dtype=torch.bfloat16)
+    params = {f"layer.{index}.weight": weight for index in range(320)}
+    spec = {"scale": 1.0, "entries": [(key, a, b) for key in params]}
+    state = {"sets": {"larry_v4": spec}, "active": "larry_v4", "custom": [],
+             "merge_seconds": 350.0, "base_bytes": sum(p.numel() * p.element_size() for p in params.values())}
+    return SimpleNamespace(_lora_state=state, named_parameters=lambda: iter(params.items())), spec, params
+
+
+def test_cuda_allowance_is_independent_of_cpu_startup_and_accounts_for_custom_work(large_merge_metadata, monkeypatch):
+    monkeypatch.delenv("H3_LORA_SWITCH_SECONDS", raising=False)
+    model, spec, _ = large_merge_metadata
+    baseline = h3_lora.switch_time_allowance(model, [], merge_device="cuda")
+    one = h3_lora.switch_time_allowance(model, [spec], merge_device="cuda")
+    two = h3_lora.switch_time_allowance(model, [spec, spec], merge_device="cuda")
+    assert 90 <= baseline < one < two <= 180
+    assert h3_lora.switch_time_allowance(model, [spec, spec], merge_device="cpu") > 1600
+    model._lora_state["merge_seconds"] = 100000
+    assert h3_lora.switch_time_allowance(model, [spec, spec], merge_device="cuda") == two
+    model._lora_state["merge_seconds"] = None
+    assert h3_lora.switch_time_allowance(model, [], merge_device="cuda") == baseline
+
+
+def test_cuda_allowance_uses_actual_rank_and_sizes_without_a_hard_cap(large_merge_metadata, monkeypatch):
+    monkeypatch.delenv("H3_LORA_SWITCH_SECONDS", raising=False)
+    model, spec, _ = large_merge_metadata
+    smaller = {"scale": 1.0, "entries": [(key, a[:32], b[:, :32]) for key, a, b in spec["entries"]]}
+    assert h3_lora.switch_time_allowance(model, [smaller], merge_device="cuda") < h3_lora.switch_time_allowance(
+        model, [spec], merge_device="cuda")
+    # Do not conceal genuinely large requests behind a fixed 180-second ceiling.
+    model._lora_state["base_bytes"] = 2e12
+    assert h3_lora.switch_time_allowance(model, [], merge_device="cuda") > 1800
+
+
+def test_cuda_allowance_covers_unknown_worker_targets_when_clearing_stack(large_merge_metadata, monkeypatch):
+    monkeypatch.delenv("H3_LORA_SWITCH_SECONDS", raising=False)
+    model, _, _ = large_merge_metadata
+    model._lora_state.update(sets={}, custom=[], base_bytes=0)
+    # A reused worker can still need to restore a previous custom stack, unknown to this parent state.
+    assert h3_lora.switch_time_allowance(model, [], merge_device="cuda") > 90
+    assert h3_lora.switch_time_allowance(model, [], merge_device="cpu") == 0
+
+
+def test_cuda_allowance_device_inference_and_override(large_merge_metadata, monkeypatch):
+    monkeypatch.delenv("H3_LORA_SWITCH_SECONDS", raising=False)
+    model, spec, params = large_merge_metadata
+    expected = h3_lora.switch_time_allowance(model, [spec], merge_device="cuda")
+    cuda_params = {key: SimpleNamespace(ndim=2, device=torch.device("cuda"), is_floating_point=lambda: True,
+                                      numel=p.numel, element_size=p.element_size) for key, p in params.items()}
+    model.named_parameters = lambda: iter(cuda_params.items())
+    assert h3_lora.switch_time_allowance(model, [spec]) == expected
+    for value, result in [("0", 0), ("45.5", 46)]:
+        monkeypatch.setenv("H3_LORA_SWITCH_SECONDS", value)
+        assert h3_lora.switch_time_allowance(model, [spec], merge_device="cuda") == result
+        assert h3_lora.switch_time_allowance(model, [spec], merge_device="cpu") == result
+    for invalid in ("nan", "inf", "-1"):
+        monkeypatch.setenv("H3_LORA_SWITCH_SECONDS", invalid)
+        with pytest.raises(ValueError, match="finite non-negative"):
+            h3_lora.switch_time_allowance(model, [spec], merge_device="cuda")
+
+
 def test_multiple_ordinary_loras_compose_once_with_turbo_and_survive_turbo_off(configured):
     model = TinyTransformer()
     pristine = {key: p.clone() for key, p in model.named_parameters()}

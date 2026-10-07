@@ -131,21 +131,27 @@ def test_packed_rows_include_generated_audio_text_and_keyframes():
     assert rows == (17 + 1) * 6 + 9 + round(56 / 24 * 40) * 2
 
 
-def test_duration_accounts_for_reference_encoding_and_custom_merge(monkeypatch):
+@pytest.mark.parametrize("placement, merge_device", [("pack", "cuda"), ("lazy", "cuda"), ("offload", "cpu")])
+def test_duration_accounts_for_reference_encoding_and_custom_merge(monkeypatch, placement, merge_device):
     import h3_lora
     import h3_reference
 
     prepared = [object()]
-    monkeypatch.setattr(h3_lora, "switch_time_allowance", lambda model, adapters: 90 if adapters is prepared else 0)
+    seen_devices = []
+    def allowance(model, adapters, *, merge_device):
+        seen_devices.append(merge_device)
+        return 90 if adapters is prepared else 0
+    monkeypatch.setattr(h3_lora, "switch_time_allowance", allowance)
     monkeypatch.setattr(h3_reference, "reference_rows", lambda refs, frames: 12000 if refs else 0)
     ns = namespace()
-    ns = load_functions("get_duration", **ns, PIPE=object(), _DUR_B=1.1745e-4, _DUR_C=3.8396e-9,
+    ns = load_functions("get_duration", **ns, PIPE=object(), PLACEMENT=placement, _DUR_B=1.1745e-4, _DUR_C=3.8396e-9,
                         _DECODE_BASE=15, _DECODE_PER_DEFAULT_CANVAS=15,
                         _DEFAULT_CANVAS_PIXELS=960 * 544 * 124, _PLACEMENT_ALLOWANCE=12, _PAD=10)
     args = (torch.zeros(1, 9, 1), None, None, None, 64, 96, 56, 28, 42)
     basic = ns["get_duration"](*args)
     ref = ns["get_duration"](*args, mode="reference", references=[{}], custom_adapters=prepared)
     assert ref > basic + 90
+    assert seen_devices == [merge_device, merge_device]
 
 
 def test_reference_worker_uses_shared_pipeline_and_active_stack_under_lock(monkeypatch):
@@ -176,6 +182,42 @@ def test_reference_worker_uses_shared_pipeline_and_active_stack_under_lock(monke
     output = ns["_generate"](FakeTensor(), "tags", None, None, 64, 96, 56, 28, 42,
                              "off", "reference", refs, prepared)
     assert output[0] == "video" and output[3] == "off"
+
+
+@pytest.mark.parametrize("placement", ["pack", "lazy"])
+def test_worker_places_transformer_before_merge_and_batches_vae_copies(monkeypatch, placement):
+    import h3_lora
+
+    events = []
+    class Model:
+        def __init__(self, name):
+            self.name = name
+        def to(self, device, non_blocking=False):
+            events.append((self.name, device, non_blocking))
+            return self
+    class Pipeline:
+        transformer, vae, audio_vae = Model("transformer"), Model("vae"), Model("audio_vae")
+        def __call__(self, **kwargs):
+            events.append("pipeline")
+            return {"videos": ["video"], "audio": [FakeTensor()], "sampling_rate": 32000,
+                    "timesteps": [0.9, 0.5, 0.1]}
+    fake_torch = types.ModuleType("torch")
+    fake_torch.Generator = FakeGenerator
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: True, synchronize=lambda: events.append("sync"))
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    def switch(*args):
+        events.append("switch")
+        return "larry_v4"
+    monkeypatch.setattr(h3_lora, "set_active", switch)
+    ns = load_functions("_generate", "_generate_locked", PIPE=Pipeline(), PLACEMENT=placement,
+                        _MODEL_LOCK=ObservedLock(), time=time)
+    output = ns["_generate"](FakeTensor(), "tags", None, None, 64, 96, 56, 4, 42, "larry_v4")
+    first = events.index(("vae", "cuda", True))
+    assert events[first:first + 4] == [("vae", "cuda", True), ("audio_vae", "cuda", True), "sync", "pipeline"]
+    if placement == "lazy":
+        assert events.index(("transformer", "cuda", True)) < events.index("switch")
+    assert output[4]["denoise_iterations"] == 3
+    assert output[4]["lora_seconds"] >= 0
 
 
 def test_encode_remote_uses_reference_endpoint_and_preserves_tensor_wire(monkeypatch, tmp_path):

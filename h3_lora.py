@@ -295,14 +295,65 @@ def apply_lora(transformer) -> str | None:
     return state["status"]
 
 
-def switch_time_allowance(transformer, custom_adapters: list[dict] | None = None) -> int:
-    """Conservative GPU-booking allowance; parent state cannot tell which LoRA a worker currently holds."""
+_CUDA_MERGE_TRANSFER_BYTES_PER_SECOND = 0.75e9
+_CUDA_MERGE_FLOPS_PER_SECOND = 0.5e12
+_CUDA_MERGE_FIXED_SECONDS = 15
+_CUDA_MERGE_SECONDS_PER_TARGET = 0.025
+
+
+def _adapter_cuda_seconds(spec) -> float:
+    """Estimate streamed FP32 factor uploads and low-rank products from shapes, without accessing tensor data."""
+    if spec.get("scale", 1.0) == 0:
+        return 0.0
+    entries = spec.get("entries")
+    if entries is None:
+        entries = [(key, a, b) for key, (a, b) in spec.get("updates", {}).items()]
+    factor_bytes, flops = 0, 0
+    for key, a, b in entries:
+        if spec.get("target_scales", {}).get(key, 1.0) == 0:
+            continue
+        # A is transferred once per target and B once across its row chunks. Budget their FP32 sizes even
+        # when the source is BF16, so the estimate does not depend on where the driver performs conversion.
+        factor_bytes += 4 * (a.numel() + b.numel())
+        flops += 2 * b.shape[0] * a.shape[1] * a.shape[0]
+    return factor_bytes / _CUDA_MERGE_TRANSFER_BYTES_PER_SECOND + flops / _CUDA_MERGE_FLOPS_PER_SECOND
+
+
+def _cuda_switch_allowance(state, params, custom_adapters) -> int:
+    # A reused worker may hold ordinary adapters whose targets are absent from the parent's base_weights.
+    # Budget restoring every eligible 2-D parameter, rather than assuming the parent's active set is a hit.
+    base_bytes = max(state.get("base_bytes", 0), sum(param.numel() * param.element_size() for param in params.values()))
+    target_count = max(len(params), len(state.get("base_weights", {})))
+    turbo = max((_adapter_cuda_seconds(spec) for spec in state.get("sets", {}).values()), default=0.0)
+    custom = state.get("custom", []) if custom_adapters is None else custom_adapters
+    ordinary = sum(_adapter_cuda_seconds(spec) for spec in custom)
+    # These deliberately conservative effective rates cover pageable host transfers, small GEMMs and driver
+    # overhead. They describe actual CUDA work, not CPU startup time, and grow with model size and adapter rank.
+    seconds = (_CUDA_MERGE_FIXED_SECONDS + base_bytes / _CUDA_MERGE_TRANSFER_BYTES_PER_SECOND
+               + turbo + ordinary + target_count * _CUDA_MERGE_SECONDS_PER_TARGET)
+    return max(60, math.ceil(seconds))
+
+
+def switch_time_allowance(transformer, custom_adapters: list[dict] | None = None, merge_device: str | None = None) -> int:
+    """Book merge work without treating slow CPU initialization as a CUDA benchmark.
+
+    Pass merge_device="cuda" when placement moves weights to CUDA before switching. When omitted, only an
+    entirely CUDA-resident set of eligible parameters selects the CUDA estimate. CPU/offload retains the
+    historical startup-based estimate. H3_LORA_SWITCH_SECONDS overrides either nonempty-model path.
+    """
+    if merge_device not in (None, "cpu", "cuda"):
+        raise ValueError("merge_device must be cpu, cuda or None")
     state = getattr(transformer, "_lora_state", None)
+    named_parameters = getattr(transformer, "named_parameters", None)
+    params = {key: param for key, param in named_parameters()
+              if param.ndim == 2 and param.is_floating_point()} if named_parameters is not None else {}
+    on_cuda = merge_device == "cuda" or (merge_device is None and bool(params)
+                                         and all(param.device.type == "cuda" for param in params.values()))
     if not state:
-        if not custom_adapters:
+        if not custom_adapters and not (on_cuda and transformer is not None):
             return 0
         state = {"sets": {}, "custom": [], "merge_seconds": None, "base_bytes": 0}
-    if not state["sets"] and not custom_adapters and not state.get("custom"):
+    if not on_cuda and not state["sets"] and not custom_adapters and not state.get("custom"):
         return 0
     override = os.environ.get("H3_LORA_SWITCH_SECONDS")
     if override is not None:
@@ -310,6 +361,8 @@ def switch_time_allowance(transformer, custom_adapters: list[dict] | None = None
         if not math.isfinite(seconds) or seconds < 0:
             raise ValueError("H3_LORA_SWITCH_SECONDS must be a finite non-negative number")
         return math.ceil(seconds)
+    if on_cuda:
+        return _cuda_switch_allowance(state, params, custom_adapters)
     elapsed = state["merge_seconds"]
     ordinary_count = max(len(custom_adapters or []), len(state.get("custom", [])))
     if elapsed is None:

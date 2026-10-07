@@ -259,8 +259,14 @@ def get_duration(prompt_embeds, text_token_tags, image, last_image, height, widt
         reference_encode = 15 + 0.001 * extra_rows
     denoise = steps * (_DUR_B * rows + _DUR_C * rows**2)
     decode = _DECODE_BASE + _DECODE_PER_DEFAULT_CANVAS * (height * width * num_frames) / _DEFAULT_CANVAS_PIXELS
-    switch = h3_lora.switch_time_allowance(getattr(PIPE, "transformer", None), custom_adapters)
-    return max(60, int(denoise + decode + reference_encode) + _PLACEMENT_ALLOWANCE + _PAD + switch)
+    # Both pack and lazy merge after the transformer reaches CUDA; CPU startup timings do not apply.
+    switch = h3_lora.switch_time_allowance(
+        getattr(PIPE, "transformer", None), custom_adapters,
+        merge_device="cuda" if PLACEMENT in ("pack", "lazy") else "cpu",
+    )
+    booked = max(60, int(denoise + decode + reference_encode) + _PLACEMENT_ALLOWANCE + _PAD + switch)
+    print(f"[gen] GPU booking {booked}s · adapter allowance {switch}s · placement {PLACEMENT}", flush=True)
+    return booked
 
 
 @spaces.GPU(duration=get_duration, size=GPU_SIZE)
@@ -292,7 +298,7 @@ def _generate_locked(prompt_embeds, text_token_tags, image, last_image, height, 
     placed = synchronized_time()
     if PLACEMENT == "lazy":
         # Merge on the destination GPU, before moving the two VAEs there.
-        PIPE.transformer.to("cuda")
+        PIPE.transformer.to("cuda", non_blocking=True)
     placement_seconds = synchronized_time() - placed
     switched = time.perf_counter()
     # Rebuild the requested LoRA from the original base in place (a no-op when the state already matches).
@@ -304,11 +310,10 @@ def _generate_locked(prompt_embeds, text_token_tags, image, last_image, height, 
     switch_seconds = synchronized_time() - switched
 
     placed = time.perf_counter()
-    if PLACEMENT == "lazy":
-        PIPE.to("cuda")
-    elif PLACEMENT == "pack":
-        PIPE.vae.to("cuda")
-        PIPE.audio_vae.to("cuda")
+    if PLACEMENT in ("lazy", "pack"):
+        # Enqueue both VAEs before a single synchronization, instead of waiting on every parameter copy.
+        PIPE.vae.to("cuda", non_blocking=True)
+        PIPE.audio_vae.to("cuda", non_blocking=True)
     placement_seconds += synchronized_time() - placed
 
     pipeline_started = time.perf_counter()
