@@ -61,7 +61,16 @@ def loader(monkeypatch):
 
 
 def run(block):
-    return block(torch.tensor([3.0]), torch.ones(1, 2))
+    return block(torch.full((1, h3_aoti.MIN_SEQUENCE_ROWS, 1), 3.0), torch.ones(1, 2))[0, 0, 0]
+
+
+@pytest.mark.parametrize("rows", [2047, 262145])
+def test_out_of_range_sequence_never_reaches_compiled_runtime(loader, tmp_path, rows):
+    transformer = make_transformer(2.0)
+    h3_aoti.patch_blocks(transformer, tmp_path)
+    with pytest.raises(ValueError, match="sequence rows"):
+        transformer.transformer_blocks[0](torch.empty(1, rows, 1), torch.ones(1, 2))
+    assert not loader
 
 
 def test_each_block_uses_its_own_weights_without_rebuilding_unchanged_bindings(loader, tmp_path):

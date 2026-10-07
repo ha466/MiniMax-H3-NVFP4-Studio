@@ -131,6 +131,8 @@ def _prepare_sets(sets, params) -> set[str]:
                 raise ValueError(f"LoRA `{name}` shape mismatch for `{key}`")
             if not param.is_floating_point() or param.device.type == "meta":
                 raise ValueError(f"LoRA target `{key}` must be a materialized floating-point parameter")
+            if not math.isfinite(spec.get("target_scales", {}).get(key, 1.0) * spec["scale"]):
+                raise ValueError(f"LoRA `{name}` alpha must be finite")
             updates[key] = (a, b)
         if not updates:
             raise ValueError(f"LoRA `{name}` contains no updates")
@@ -157,24 +159,29 @@ def _capture_originals(params, targets):
 
 @torch.no_grad()
 def _write_from_originals(state, params, name, targets):
-    spec = state["sets"].get(name)
-    updates = spec["updates"] if spec else {}
+    specs = ([state["sets"][name]] if name != "off" else []) + state.get("pending_custom", state.get("custom", []))
     for key in sorted(targets):
         param, base = params[key], state["base_weights"][key]
         if tuple(param.shape) != tuple(base.shape) or param.dtype != base.dtype:
             raise ValueError(f"LoRA target `{key}` changed shape or dtype after initialization")
-        if key not in updates:
+        updates = [(spec["updates"][key], spec["scale"] * spec.get("target_scales", {}).get(key, 1.0))
+                   for spec in specs if key in spec["updates"] and spec["scale"] != 0]
+        if not updates:
             param.copy_(base)
             continue
-        a, b = updates[key]
-        a32 = a.to(device="cpu", dtype=torch.float32)
+        prepared = [(a.to(device="cpu", dtype=torch.float32), b, scale) for (a, b), scale in updates]
         # Bound temporary FP32 memory to a few rows, rather than allocating a full dense delta.
         for start in range(0, base.shape[0], _ROWS_PER_CHUNK):
             stop = start + _ROWS_PER_CHUNK
-            delta = b[start:stop].to(device="cpu", dtype=torch.float32) @ a32
-            # Out-of-place addition is essential: base.float() aliases base when its dtype already is FP32.
-            merged = base[start:stop].float() + delta * spec["scale"]
-            param[start:stop].copy_(merged.to(dtype=param.dtype))
+            # Accumulate every adapter in FP32, then round just once to the live weight dtype.
+            merged = base[start:stop].float().clone()
+            for a32, b, scale in prepared:
+                delta = b[start:stop].to(device="cpu", dtype=torch.float32) @ a32
+                merged = merged + delta * scale
+            rounded = merged.to(dtype=param.dtype)
+            if not torch.isfinite(rounded).all():
+                raise ValueError(f"LoRA merge overflow for `{key}`; check the adapter weights, alpha and strength")
+            param[start:stop].copy_(rounded)
 
 
 def available() -> list[str]:
@@ -204,14 +211,11 @@ def apply_lora(transformer) -> str | None:
         sets["larry_v4"] = _load_larry(inner_dim, LARRY_V4_FILE, LARRY_V4_STRENGTH, "Larry v4 (step600 EMA)")
     if os.environ.get("H3_LIGHTX", "on").lower() not in ("", "off", "none"):
         sets["lightx"] = _load_lightx()
-    if not sets:
-        return None
-
-    active = DEFAULT_LORA if DEFAULT_LORA in sets or DEFAULT_LORA == "off" else next(iter(sets))
+    active = DEFAULT_LORA if DEFAULT_LORA in sets or DEFAULT_LORA == "off" else next(iter(sets), "off")
     params = dict(transformer.named_parameters())
     targets = _prepare_sets(sets, params)
     originals = _capture_originals(params, targets)
-    state = {"active": "off", "sets": sets, "base_weights": originals, "valid": True, "status": None,
+    state = {"active": "off", "sets": sets, "custom": [], "base_weights": originals, "valid": True, "status": None,
              "base_bytes": sum(value.numel() * value.element_size() for value in originals.values()),
              "merge_seconds": None}
     transformer._lora_state = state
@@ -224,13 +228,20 @@ def apply_lora(transformer) -> str | None:
         + ", ".join(f"`{name}` ({spec['label']}, {len(spec['entries'])} weights)" for name, spec in sets.items())
         + f" · startup `{active}`"
     )
+    if not sets:
+        state["status"] = "No Turbo LoRA loaded"
+        return None
     return state["status"]
 
 
-def switch_time_allowance(transformer) -> int:
+def switch_time_allowance(transformer, custom_adapters: list[dict] | None = None) -> int:
     """Conservative GPU-booking allowance; parent state cannot tell which LoRA a worker currently holds."""
     state = getattr(transformer, "_lora_state", None)
-    if not state or not state["sets"]:
+    if not state:
+        if not custom_adapters:
+            return 0
+        state = {"sets": {}, "custom": [], "merge_seconds": None, "base_bytes": 0}
+    if not state["sets"] and not custom_adapters and not state.get("custom"):
         return 0
     override = os.environ.get("H3_LORA_SWITCH_SECONDS")
     if override is not None:
@@ -239,37 +250,66 @@ def switch_time_allowance(transformer) -> int:
             raise ValueError("H3_LORA_SWITCH_SECONDS must be a finite non-negative number")
         return math.ceil(seconds)
     elapsed = state["merge_seconds"]
+    ordinary_count = max(len(custom_adapters or []), len(state.get("custom", [])))
     if elapsed is None:
-        return 120  # Startup selected off, so no merge has been measured.
-    return max(60, math.ceil(1.5 * elapsed + state["base_bytes"] / 2e9 + 15))
+        return 120 * (1 + ordinary_count)  # Startup selected off, so no merge has been measured.
+    # Each additional adapter incurs its own low-rank products, while the base copy is shared.
+    return max(60, math.ceil(1.5 * elapsed * (1 + ordinary_count) + state["base_bytes"] / 2e9 + 15))
 
 
-def set_active(transformer, name: str) -> str:
-    """Rebuild from the original base; the caller must serialize the entire switch + inference transaction."""
+def set_active(transformer, name: str, custom_adapters: list[dict] | None = None) -> str:
+    """Compose Turbo and ordinary adapters once from base, under the caller's inference lock.
+
+    Omit custom_adapters to retain the current ordinary stack; [] explicitly removes it.
+    prepare_adapters() performs Hub I/O before GPU allocation; this function never downloads.
+    """
+    global _PIPE_TRANSFORMER
     state = getattr(transformer, "_lora_state", None)
     if state is None:
         if name != "off":
             raise ValueError(f"LoRA `{name}` is not loaded")
-        return "off"
+        if not custom_adapters:
+            return "off"
+        # Ordinary adapters also work when the app deliberately skips Turbo initialization entirely.
+        state = {"active": "off", "sets": {}, "custom": [], "base_weights": {}, "valid": True,
+                 "status": "No Turbo LoRA loaded", "base_bytes": 0, "merge_seconds": None}
+        transformer._lora_state = state
+        _PIPE_TRANSFORMER = transformer
     if name != "off" and name not in state["sets"]:
         raise ValueError(f"LoRA `{name}` is not loaded")
-    if state["active"] == name and state["valid"]:
-        return name
     params = dict(transformer.named_parameters())
+    custom = state.get("custom", []) if custom_adapters is None else list(custom_adapters)
+    custom_sets = {f"custom:{i}": spec for i, spec in enumerate(custom)}
+    custom_targets = _prepare_sets(custom_sets, params)
+    signature = lambda specs: tuple((spec.get("id", id(spec)), spec["scale"]) for spec in specs)
+    if state["active"] == name and state["valid"] and signature(custom) == signature(state.get("custom", [])):
+        return name
+    # Previously untargeted parameters are still pristine. Capture only these, after validating the whole stack.
+    new_targets = custom_targets - state["base_weights"].keys()
+    previous_targets = set(state["sets"].get(state["active"], {}).get("updates", {}))
+    previous_targets.update(key for spec in state.get("custom", []) for key in spec["updates"])
+    if new_targets & previous_targets:
+        raise RuntimeError("Original weights for an active adapter are missing; reload the model before switching")
+    state["base_weights"].update(_capture_originals(params, new_targets))
+    state["base_bytes"] = sum(value.numel() * value.element_size() for value in state["base_weights"].values())
     if state["valid"]:
         old = state["sets"].get(state["active"], {})
         new = state["sets"].get(name, {})
-        targets = set(old.get("updates", {})) | set(new.get("updates", {}))
+        targets = set(old.get("updates", {})) | set(new.get("updates", {})) | custom_targets
+        targets.update(key for spec in state.get("custom", []) for key in spec["updates"])
     else:
         # A failed copy can leave only part of the previous switch written. Rebuild every target on retry.
         targets = set(state["base_weights"])
     state["valid"] = False
+    state["pending_custom"] = custom
     try:
         _write_from_originals(state, params, name, targets)
     finally:
         import h3_aoti
 
         h3_aoti.invalidate_weights(transformer)
+        state.pop("pending_custom", None)
+    state["custom"] = custom
     state["active"], state["valid"] = name, True
     return name
 

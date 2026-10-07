@@ -75,6 +75,7 @@ def config_namespace(monkeypatch, pipe):
     return load_functions(
         "studio_config",
         PIPE=pipe,
+        REF_PIPE=object() if pipe is not None else None,
         CANVASES={"landscape": (544, 960), "square": (544, 544)},
         DEFAULT_CANVAS="landscape",
         MIN_UI_DURATION=2,
@@ -231,9 +232,9 @@ def test_generation_exception_releases_lock_for_another_thread():
     results, errors = [], []
 
     def generate_locked(*args):
-        if args[-1] == "larry":
+        if args[9] == "larry":
             raise RuntimeError("Inference failed")
-        return args[-1]
+        return args[9]
 
     generate = load_functions("_generate", _MODEL_LOCK=lock, _generate_locked=generate_locked)["_generate"]
     with pytest.raises(RuntimeError, match="Inference failed"):

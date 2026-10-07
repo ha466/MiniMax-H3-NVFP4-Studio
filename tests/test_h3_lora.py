@@ -229,3 +229,125 @@ def test_switch_allowance_uses_measured_work_and_has_an_explicit_override(monkey
         with pytest.raises(ValueError, match="finite non-negative"):
             h3_lora.switch_time_allowance(model)
     assert h3_lora.switch_time_allowance(None) == 0
+
+
+def test_switch_allowance_covers_an_ordinary_only_stack(monkeypatch):
+    monkeypatch.delenv("H3_LORA_SWITCH_SECONDS", raising=False)
+    model = SimpleNamespace(_lora_state={"sets": {}, "merge_seconds": None, "base_bytes": 0, "custom": []})
+    assert h3_lora.switch_time_allowance(model) == 0
+    assert h3_lora.switch_time_allowance(model, [{}, {}]) == 360
+    model._lora_state["custom"] = [{}]
+    assert h3_lora.switch_time_allowance(model, []) == 240
+    assert h3_lora.switch_time_allowance(SimpleNamespace(), [{}]) == 240
+
+
+def test_multiple_ordinary_loras_compose_once_with_turbo_and_survive_turbo_off(configured):
+    model = TinyTransformer()
+    pristine = {key: p.clone() for key, p in model.named_parameters()}
+    h3_lora.apply_lora(model)
+    ordinary = [adapter("style", ["left"], 0.7), adapter("character", ["left", "right"], -0.4)]
+    ordinary[0]["target_scales"] = {"left": 0.25}
+    for turbo in ("lightx", "off", "larry_v4", "off") * 5:
+        h3_lora.set_active(model, turbo, custom_adapters=ordinary)
+        active = ([model._lora_state["sets"][turbo]] if turbo != "off" else []) + ordinary
+        expected = {key: p.float().clone() for key, p in pristine.items()}
+        for spec in active:
+            for key, a, b in spec["entries"]:
+                expected[key] += (b.float() @ a.float()) * spec["scale"] * spec.get("target_scales", {}).get(key, 1)
+        for key, p in model.named_parameters():
+            assert torch.equal(p, expected[key].to(p.dtype))
+    # A Turbo-only switch preserves the current ordinary adapters.
+    before = {key: p.clone() for key, p in model.named_parameters()}
+    h3_lora.set_active(model, "off")
+    assert all(torch.equal(p, before[key]) for key, p in model.named_parameters())
+    # Explicit [] removes the ordinary stack and restores every base bit.
+    h3_lora.set_active(model, "off", custom_adapters=[])
+    assert all(torch.equal(p, pristine[key]) for key, p in model.named_parameters())
+
+
+def test_ordinary_adapter_captures_new_targets_and_invalidates_aoti(configured, monkeypatch):
+    model = TinyTransformer()
+    model.extra = torch.nn.Parameter(torch.full_like(model.left, 0.17))
+    pristine = {key: p.clone() for key, p in model.named_parameters()}
+    h3_lora.apply_lora(model)
+    assert "extra" not in model._lora_state["base_weights"]
+    calls = []
+    monkeypatch.setattr(h3_aoti, "invalidate_weights", lambda transformer: calls.append(transformer))
+    h3_lora.set_active(model, "off", custom_adapters=[adapter("extra", ["extra"])])
+    assert calls == [model]
+    assert torch.equal(model._lora_state["base_weights"]["extra"], pristine["extra"])
+    pointer = model.extra.data_ptr()
+    h3_lora.set_active(model, "off", custom_adapters=[])
+    assert all(torch.equal(p, pristine[key]) for key, p in model.named_parameters())
+    assert model.extra.data_ptr() == pointer
+
+
+def test_ordinary_adapter_works_when_every_turbo_is_disabled(configured, monkeypatch):
+    monkeypatch.setattr(h3_lora, "LARRY_FILE", "off")
+    monkeypatch.setattr(h3_lora, "LARRY_V4_FILE", "off")
+    monkeypatch.setenv("H3_LIGHTX", "off")
+    model = TinyTransformer()
+    pristine = {key: p.clone() for key, p in model.named_parameters()}
+    assert h3_lora.apply_lora(model) is None
+    h3_lora.set_active(model, "off", custom_adapters=[adapter("custom", ["left"])])
+    assert not torch.equal(model.left, pristine["left"])
+    h3_lora.set_active(model, "off", custom_adapters=[])
+    assert all(torch.equal(p, pristine[key]) for key, p in model.named_parameters())
+
+
+def test_ordinary_adapter_can_initialize_without_any_turbo_state():
+    model = TinyTransformer()
+    pristine = {key: p.clone() for key, p in model.named_parameters()}
+    h3_lora.set_active(model, "off", custom_adapters=[adapter("custom", ["left"])])
+    assert not torch.equal(model.left, pristine["left"])
+    assert h3_lora.available() == ["off"]
+    h3_lora.set_active(model, "off", custom_adapters=[])
+    assert all(torch.equal(p, pristine[key]) for key, p in model.named_parameters())
+
+
+def test_overflow_does_not_leave_a_valid_adapter_state(configured):
+    model = TinyTransformer()
+    h3_lora.apply_lora(model)
+    broken = adapter("overflow", ["left"], 1e38)
+    broken["entries"] = [("left", torch.full((1, 3), 1e30), torch.full((2, 1), 1e30))]
+    with pytest.raises(ValueError, match="overflow"):
+        h3_lora.set_active(model, "off", custom_adapters=[broken])
+    assert not model._lora_state["valid"]
+    h3_lora.set_active(model, "off", custom_adapters=[])
+    assert model._lora_state["valid"] and torch.isfinite(model.left).all()
+
+
+def test_bad_ordinary_stack_does_not_modify_current_stack_or_weights(configured):
+    model = TinyTransformer()
+    h3_lora.apply_lora(model)
+    good = adapter("good", ["right"])
+    h3_lora.set_active(model, "larry", custom_adapters=[good])
+    snapshot = {key: p.clone() for key, p in model.named_parameters()}
+    with pytest.raises(KeyError):
+        h3_lora.set_active(model, "off", custom_adapters=[good, adapter("bad", ["missing"])])
+    assert model._lora_state["active"] == "larry" and model._lora_state["custom"] == [good]
+    assert all(torch.equal(p, snapshot[key]) for key, p in model.named_parameters())
+
+
+def test_failed_ordinary_merge_restores_previous_stack_on_retry(configured, monkeypatch):
+    model = TinyTransformer()
+    h3_lora.apply_lora(model)
+    good = adapter("good", ["right"])
+    h3_lora.set_active(model, "larry", custom_adapters=[good])
+    snapshot = {key: p.clone() for key, p in model.named_parameters()}
+    writer = h3_lora._write_from_originals
+
+    def fail(state, params, name, targets):
+        with torch.no_grad():
+            params["left"].fill_(777)
+        raise RuntimeError("interrupted ordinary merge")
+
+    monkeypatch.setattr(h3_lora, "_write_from_originals", fail)
+    with pytest.raises(RuntimeError, match="interrupted ordinary"):
+        h3_lora.set_active(model, "off", custom_adapters=[adapter("replacement", ["left"])])
+    assert not model._lora_state["valid"] and "pending_custom" not in model._lora_state
+    assert model._lora_state["custom"] == [good]
+    monkeypatch.setattr(h3_lora, "_write_from_originals", writer)
+    h3_lora.set_active(model, "larry")
+    assert model._lora_state["valid"]
+    assert all(torch.equal(p, snapshot[key]) for key, p in model.named_parameters())

@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import traceback
+import uuid
 from functools import cache
 
 # Before anything that could initialize CUDA: `import spaces` patches `torch.cuda` so the 72 GiB load can happen at
@@ -75,6 +76,7 @@ def lower_duration_floor(seconds: float = MIN_UI_DURATION) -> None:
 OUTPUT_DIR = os.path.join(tempfile.gettempdir(), "h3-outputs")
 
 PIPE = None
+REF_PIPE = None
 MANAGER = None
 LOAD_ERROR: str | None = None
 LOADED_IN: float | None = None
@@ -103,7 +105,7 @@ def load_models() -> str | None:
     Both autoencoders carry `_keep_in_fp32_modules` over every module and stay float32: a bfloat16 audio VAE decodes
     the soundtrack roughly 20 dB too quiet.
     """
-    global PIPE, MANAGER, LOAD_ERROR, LOADED_IN, LORA_STATUS
+    global PIPE, REF_PIPE, MANAGER, LOAD_ERROR, LOADED_IN, LORA_STATUS
 
     if PIPE is not None or LOAD_ERROR is not None:
         return LOAD_ERROR
@@ -130,6 +132,9 @@ def load_models() -> str | None:
         if LORA_STATUS:
             print(f"[gen] {LORA_STATUS}", flush=True)
 
+        # Reference audio encoding needs native attention in the FP32 autoencoders.
+        pipe.vae.set_attention_backend("native")
+        pipe.audio_vae.set_attention_backend("native")
         pipe.transformer.set_attention_backend(ATTENTION)
 
         # Still startup, still free: an AoTI package carries no weights and opens its archive lazily inside the GPU
@@ -137,6 +142,10 @@ def load_models() -> str | None:
         import h3_aoti
 
         h3_aoti.maybe_load(pipe.transformer)
+
+        from h3_reference import build_shared_reference_pipeline
+
+        reference_pipe = build_shared_reference_pipeline(pipe, MODEL_REPO)
 
         if PLACEMENT == "pack":
             # Scoped to the transformer. `spaces` packs every startup-resident CUDA tensor into a second on-disk copy,
@@ -148,7 +157,7 @@ def load_models() -> str | None:
             manager.enable_auto_cpu_offload(device="cuda")
             _arm_decode_hooks(pipe)
 
-        PIPE, MANAGER = pipe, manager
+        PIPE, REF_PIPE, MANAGER = pipe, reference_pipe, manager
         LOADED_IN = time.time() - started
         print(f"[gen] ready in {LOADED_IN:.0f}s", flush=True)
     except Exception as error:
@@ -158,21 +167,19 @@ def load_models() -> str | None:
 
 
 def _arm_decode_hooks(pipe):
-    """Make the offload hooks fire for the two VAEs.
-    `enable_auto_cpu_offload` wraps `forward`, and the decode blocks call `vae.decode(...)` directly, so the hook
-    never runs and the VAE is still on the host when the latents arrive on the card.
-    """
+    """Make offload placement run for direct VAE encode and decode calls in either workflow."""
     for name in ("vae", "audio_vae"):
         module = getattr(pipe, name)
-        inner = module.decode
+        for method in ("encode", "decode"):
+            inner = getattr(module, method)
 
-        def armed(*args, _module=module, _decode=inner, **kwargs):
-            hook = getattr(_module, "_hf_hook", None)
-            if hook is not None:
-                hook.pre_forward(_module)
-            return _decode(*args, **kwargs)
+            def armed(*args, _module=module, _inner=inner, **kwargs):
+                hook = getattr(_module, "_hf_hook", None)
+                if hook is not None:
+                    hook.pre_forward(_module)
+                return _inner(*args, **kwargs)
 
-        module.decode = armed
+            setattr(module, method, armed)
 
 
 @cache
@@ -195,21 +202,20 @@ def conditioner_client(ip_token):
     return Client(CONDITIONER_SPACE, headers={"x-ip-token": ip_token})
 
 
-def encode_remote(prompt, image_path, last_image_path, canvas, num_frames, rewrite_prompt=False, ip_token=None):
+def encode_remote(prompt, image_path, last_image_path, canvas, num_frames, rewrite_prompt=False, ip_token=None, references=None):
     """`/encode` on the conditioner Space: a safetensors file holding `prompt_embeds` + `text_token_tags`, with the
     resolved `height` / `width` / `num_frames` in its metadata, plus the plan. `canvas` is the label."""
     from gradio_client import handle_file
     from safetensors import safe_open
 
-    path, plan = conditioner_client(ip_token).predict(
-        prompt=prompt,
-        image_path=handle_file(image_path) if image_path else None,
-        last_image_path=handle_file(last_image_path) if last_image_path else None,
-        canvas=canvas,
-        num_frames=num_frames,
-        rewrite_prompt=bool(rewrite_prompt),
-        api_name="/encode",
-    )
+    inputs = dict(prompt=prompt, canvas=canvas, num_frames=num_frames, rewrite_prompt=bool(rewrite_prompt))
+    if references is None:
+        inputs.update(image_path=handle_file(image_path) if image_path else None,
+                      last_image_path=handle_file(last_image_path) if last_image_path else None, api_name="/encode")
+    else:
+        inputs.update(media=[handle_file(entry["path"]) for entry in references],
+                      kinds=",".join(entry["kind"] for entry in references), api_name="/encode_ref2va")
+    path, plan = conditioner_client(ip_token).predict(**inputs)
     with safe_open(path, framework="pt") as handle:
         metadata = handle.metadata()
         return handle.get_tensor("prompt_embeds"), handle.get_tensor("text_token_tags"), metadata, plan
@@ -224,27 +230,50 @@ _DECODE_BASE, _DECODE_PER_DEFAULT_CANVAS, _DEFAULT_CANVAS_PIXELS = 15, 15, 960 *
 _PLACEMENT_ALLOWANCE, _PAD = 12, 10
 
 
-def get_duration(prompt_embeds, text_token_tags, image, last_image, height, width, num_frames, steps, seed, lora="larry", *a, **k):
-    import h3_lora
-
-    height, width, num_frames, steps = int(height), int(width), int(num_frames), int(steps)
+def _packed_rows(prompt_embeds, image, last_image, height, width, num_frames, references=None):
+    """Estimate all streams in the packed sequence before reserving a GPU."""
     latent_frames = (num_frames - LATENTS_PER_CHUNK) // FRAMES_PER_CHUNK * LATENTS_PER_CHUNK + 2
     patches = (height // 32) * (width // 32)
     rows = latent_frames * patches + (int(image is not None) + int(last_image is not None)) * patches
+    shape = getattr(prompt_embeds, "shape", ())
+    rows += int(shape[1]) if len(shape) > 1 else 0
+    rows += round(num_frames / FPS * 40) * 2  # generated stereo audio
+    if references:
+        from h3_reference import reference_rows
+
+        rows += reference_rows(references, num_frames)
+    return rows
+
+
+def get_duration(prompt_embeds, text_token_tags, image, last_image, height, width, num_frames, steps, seed, lora="larry",
+                 mode="basic", references=None, custom_adapters=None, *a, **k):
+    import h3_lora
+
+    height, width, num_frames, steps = int(height), int(width), int(num_frames), int(steps)
+    rows = _packed_rows(prompt_embeds, image, last_image, height, width, num_frames, references)
+    reference_encode = 0
+    if mode == "reference":
+        from h3_reference import reference_rows
+
+        extra_rows = reference_rows(references or [], num_frames)
+        reference_encode = 15 + 0.001 * extra_rows
     denoise = steps * (_DUR_B * rows + _DUR_C * rows**2)
     decode = _DECODE_BASE + _DECODE_PER_DEFAULT_CANVAS * (height * width * num_frames) / _DEFAULT_CANVAS_PIXELS
-    switch = h3_lora.switch_time_allowance(getattr(PIPE, "transformer", None))
-    return max(60, int(denoise + decode) + _PLACEMENT_ALLOWANCE + _PAD + switch)
+    switch = h3_lora.switch_time_allowance(getattr(PIPE, "transformer", None), custom_adapters)
+    return max(60, int(denoise + decode + reference_encode) + _PLACEMENT_ALLOWANCE + _PAD + switch)
 
 
 @spaces.GPU(duration=get_duration, size=GPU_SIZE)
-def _generate(prompt_embeds, text_token_tags, image, last_image, height, width, num_frames, steps, seed, lora="larry"):
+def _generate(prompt_embeds, text_token_tags, image, last_image, height, width, num_frames, steps, seed, lora="larry",
+              mode="basic", references=None, custom_adapters=None):
     # One shared transformer: a switch must not race another request's denoising loop.
     with _MODEL_LOCK:
-        return _generate_locked(prompt_embeds, text_token_tags, image, last_image, height, width, num_frames, steps, seed, lora)
+        return _generate_locked(prompt_embeds, text_token_tags, image, last_image, height, width, num_frames, steps, seed,
+                                lora, mode, references, custom_adapters)
 
 
-def _generate_locked(prompt_embeds, text_token_tags, image, last_image, height, width, num_frames, steps, seed, lora="larry"):
+def _generate_locked(prompt_embeds, text_token_tags, image, last_image, height, width, num_frames, steps, seed, lora="larry",
+                     mode="basic", references=None, custom_adapters=None):
     """The only thing on GPU time: the packed-sequence denoise loop and the two decoders.
     Only the three generated outputs come back — a `@spaces.GPU` return crosses a process boundary by pickling, and
     the full `PipelineState` still holds the packed latents, the rotary grid and the row indices on the card.
@@ -255,7 +284,10 @@ def _generate_locked(prompt_embeds, text_token_tags, image, last_image, height, 
 
     # Rebuild the requested LoRA from the original base in place (a no-op when the state already matches).
     # The live parameter storage stays stable, including for compiled AoTI blocks.
-    active_lora = h3_lora.set_active(PIPE.transformer, lora)
+    if custom_adapters is None:
+        active_lora = h3_lora.set_active(PIPE.transformer, lora)
+    else:
+        active_lora = h3_lora.set_active(PIPE.transformer, lora, custom_adapters=custom_adapters)
 
     if PLACEMENT == "lazy":
         PIPE.to("cuda")
@@ -263,52 +295,76 @@ def _generate_locked(prompt_embeds, text_token_tags, image, last_image, height, 
         PIPE.vae.to("cuda")
         PIPE.audio_vae.to("cuda")
 
-    state = PIPE(
+    inputs = dict(
         prompt_embeds=prompt_embeds.to("cuda"),
         text_token_tags=text_token_tags,
-        image=image,
-        last_image=last_image,
         height=height,
         width=width,
         num_frames=num_frames,
         num_inference_steps=int(steps),
         generator=torch.Generator("cpu").manual_seed(int(seed)),
     )
+    if mode == "reference":
+        from h3_reference import build_references
+
+        if REF_PIPE is None:
+            raise RuntimeError("The reference workflow is not ready")
+        state = REF_PIPE(**inputs, references=build_references(references), output_type="np")
+    else:
+        state = PIPE(**inputs, image=image, last_image=last_image)
     return state.get("videos")[0], state.get("audio")[0].cpu(), state.get("sampling_rate"), active_lora
 
 
 def _fit_keyframe(image_path, current_canvas):
-    """Cover-crop an uploaded keyframe to the closest supported aspect ratio and pick that ratio's smallest
-    (fastest) canvas, unless the caller already picked a matching ratio. Returns `(image_path, canvas_label)`."""
-    from PIL import Image as _Image
+    """Fit an upright RGB copy to the selected canvas, without overwriting the user's upload."""
+    from PIL import Image, ImageOps
+    from h3_reference import MAX_FILE_BYTES, MAX_IMAGE_PIXELS
 
-    img = _Image.open(image_path)
-    aspect = img.width / img.height
-    fastest = {}
-    for label, (h, w) in CANVASES.items():
-        r = w / h
-        if r not in fastest or w * h < fastest[r][1][0] * fastest[r][1][1]:
-            fastest[r] = (label, (h, w))
-    ratio = min(fastest, key=lambda r: abs(r - aspect))
-    label, (h, w) = fastest[ratio]
+    if os.path.getsize(image_path) > MAX_FILE_BYTES:
+        raise ValueError("Each keyframe must be at most 128 MiB")
+    height, width = CANVASES[current_canvas]
+    with Image.open(image_path) as source:
+        if source.width * source.height > MAX_IMAGE_PIXELS:
+            raise ValueError("Keyframes must contain at most 40 million pixels")
+        img = ImageOps.fit(ImageOps.exif_transpose(source).convert("RGB"), (width, height), Image.Resampling.LANCZOS)
+    with tempfile.NamedTemporaryFile(prefix="h3-keyframe-", suffix=".png", delete=False) as handle:
+        path = handle.name
+    try:
+        img.save(path)
+    except Exception:
+        os.unlink(path)
+        raise
+    return path, current_canvas
 
-    cur_h, cur_w = CANVASES[current_canvas]
-    if abs(cur_w / cur_h - aspect) <= abs(ratio - aspect):
-        label = current_canvas
-        h, w = cur_h, cur_w
 
-    target = w / h
-    if abs(img.width / img.height - target) > 1e-3:
-        if img.width / img.height > target:
-            new_w = int(img.height * target)
-            left = (img.width - new_w) // 2
-            img = img.crop((left, 0, left + new_w, img.height))
-        else:
-            new_h = int(img.width / target)
-            top = (img.height - new_h) // 2
-            img = img.crop((0, top, img.width, top + new_h))
-        img.save(image_path)
-    return image_path, label
+def _uploaded_path(value):
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return value["path"]
+    return getattr(value, "path", value)
+
+
+def _validate_request(prompt, mode, canvas, duration, steps, seed):
+    import math
+
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("Enter a prompt, including when using reference media")
+    if mode not in ("basic", "reference"):
+        raise ValueError("mode must be basic or reference")
+    if canvas not in CANVASES:
+        raise ValueError("Choose a supported canvas")
+    try:
+        duration, steps, seed = float(duration), float(steps), float(seed)
+    except (TypeError, ValueError) as error:
+        raise ValueError("Duration, steps and seed must be numbers") from error
+    if not math.isfinite(duration) or not MIN_UI_DURATION <= duration <= MAX_UI_DURATION:
+        raise ValueError("Duration must be between 2 and 14 seconds")
+    if not math.isfinite(steps) or not steps.is_integer() or not 2 <= steps <= 40:
+        raise ValueError("Steps must be an integer between 2 and 40")
+    if not math.isfinite(seed) or not seed.is_integer() or not 0 <= seed <= 2**53 - 1:
+        raise ValueError("Seed must be a non-negative safe integer")
+    return duration, int(steps), int(seed)
 
 
 def _resolve_lora(lora, use_lora) -> str:
@@ -320,62 +376,84 @@ def _resolve_lora(lora, use_lora) -> str:
     return lora
 
 
-def generate(prompt, image_path=None, last_image_path=None, canvas=DEFAULT_CANVAS, duration=5, steps=6, seed=42, upsample=False, use_lora=True, lora="", ip_token=None):
+def generate(prompt, image_path=None, last_image_path=None, canvas=DEFAULT_CANVAS, duration=5, steps=6, seed=42,
+             upsample=False, use_lora=True, lora="", ip_token=None, mode="basic", reference_images=None,
+             reference_videos=None, reference_audios=None, custom_loras="[]"):
     """One request. `upsample`/`use_lora` keep their defaults so a positional API client that predates them is unaffected."""
     if LOAD_ERROR:
         raise Exception(LOAD_ERROR)
     if PIPE is None:
         raise Exception("The denoiser is still loading.")
-    if not prompt or not prompt.strip():
-        raise Exception("MiniMax-H3 always takes a prompt, keyframes or not.")
-
-    from PIL import Image, ImageOps
-
+    duration, steps, seed = _validate_request(prompt, mode, canvas, duration, steps, seed)
+    from PIL import Image
+    import h3_custom_lora
+    import h3_reference
     from diffusers.utils import encode_video
 
-    lora = _resolve_lora(lora, use_lora)
-
-    # Server mode: keyframes arrive as FileData dicts, and the cover-crop / canvas-fit that used to be an upload
-    # event in the Blocks UI runs here instead, so API callers get the same treatment.
-    first = image_path["path"] if isinstance(image_path, dict) else image_path
-    last = last_image_path["path"] if isinstance(last_image_path, dict) else last_image_path
-    if first:
-        first, canvas = _fit_keyframe(first, canvas)
-    if last:
-        last, canvas = _fit_keyframe(last, canvas)
-
+    lora = "off" if mode == "reference" and not lora else _resolve_lora(lora, use_lora)
+    first, last = _uploaded_path(image_path), _uploaded_path(last_image_path)
+    references = None
     num_frames = snap_frames(duration)
+    if mode == "reference":
+        if REF_PIPE is None:
+            raise RuntimeError("The reference workflow is not ready")
+        if first or last:
+            raise ValueError("First/last keyframes belong to Basic mode; add them as reference images instead")
+        references = h3_reference.grouped_references(reference_images, reference_audios, reference_videos)
+        num_frames = h3_reference.resolve_num_frames(references, num_frames)
+    elif reference_images or reference_audios or reference_videos:
+        raise ValueError("Switch to Reference mode to use reference media")
+    # Hub requests, downloads and format checks happen outside GPU time. An empty stack explicitly clears it.
+    prepared = h3_custom_lora.prepare_adapters(custom_loras, PIPE.transformer)
 
-    conditioned = time.time()
-    prompt_embeds, text_token_tags, metadata, plan = encode_remote(
-        prompt, first, last, canvas, num_frames, rewrite_prompt=upsample, ip_token=ip_token
-    )
-    condition_seconds = time.time() - conditioned
-    height, width, num_frames = (int(metadata[key]) for key in ("height", "width", "num_frames"))
-    refined = plan.get("refined_prompt") or ""
+    temporary = []
+    try:
+        if first:
+            first, _ = _fit_keyframe(first, canvas)
+            temporary.append(first)
+        if last:
+            last, _ = _fit_keyframe(last, canvas)
+            temporary.append(last)
 
-    def keyframe(path):
-        # The conditioning latents encoded here have to be of the image the conditioner looked at, which it prepares
-        # exactly this way.
-        return ImageOps.exif_transpose(Image.open(path)).convert("RGB") if path else None
+        conditioned = time.time()
+        prompt_embeds, text_token_tags, metadata, plan = encode_remote(
+            prompt, first, last, canvas, num_frames, rewrite_prompt=upsample, ip_token=ip_token, references=references
+        )
+        condition_seconds = time.time() - conditioned
+        height, width, resolved_frames = (int(metadata[key]) for key in ("height", "width", "num_frames"))
+        if (height, width) != CANVASES[canvas] or resolved_frames != num_frames:
+            raise RuntimeError("The conditioner returned a different canvas or duration; please retry")
+        from h3_aoti import MAX_SEQUENCE_ROWS
 
-    started = time.time()
-    frames, audio, sampling_rate, active_lora = _generate(
-        prompt_embeds,
-        text_token_tags,
-        keyframe(first),
-        keyframe(last),
-        height,
-        width,
-        num_frames,
-        steps,
-        seed,
-        lora,
-    )
-    generate_seconds = time.time() - started
+        rows = _packed_rows(prompt_embeds, first, last, height, width, num_frames, references)
+        if rows > MAX_SEQUENCE_ROWS:
+            raise ValueError(
+                f"This request needs about {rows:,} sequence rows; the limit is {MAX_SEQUENCE_ROWS:,}. "
+                "Reduce reference count, output duration or resolution."
+            )
+        refined = plan.get("refined_prompt") or ""
+
+        def keyframe(path):
+            if not path:
+                return None
+            with Image.open(path) as image:
+                return image.convert("RGB")
+
+        started = time.time()
+        frames, audio, sampling_rate, active_lora = _generate(
+            prompt_embeds, text_token_tags, keyframe(first), keyframe(last), height, width, num_frames,
+            steps, seed, lora, mode, references, prepared
+        )
+        generate_seconds = time.time() - started
+    finally:
+        for path in temporary:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
-    path = os.path.join(OUTPUT_DIR, f"h3-{int(time.time() * 1000)}.mp4")
+    path = os.path.join(OUTPUT_DIR, f"h3-{uuid.uuid4().hex}.mp4")
     encode_video(frames, fps=FPS, output_path=path, audio=audio, audio_sample_rate=sampling_rate)
 
     report = (
@@ -385,6 +463,12 @@ def generate(prompt, image_path=None, last_image_path=None, canvas=DEFAULT_CANVA
         f"denoise + decode {generate_seconds:.0f}s ({generate_seconds / int(steps):.1f} s/step) · "
         f"turbo LoRA {active_lora} · seed {int(seed)}"
     )
+    if references:
+        report += " · experimental shared-weight references: " + ", ".join(
+            " / ".join(entry["labels"]) + " " + entry["name"] for entry in references
+        )
+    if prepared:
+        report += " · custom LoRAs: " + ", ".join(f"{spec['label']} × {spec['scale']:g}" for spec in prepared)
     print(f"[gen] {report}", flush=True)
     return FileData(path=path), report, refined
 
@@ -400,14 +484,38 @@ app = Server(title="MiniMax-H3 Studio")
 @app.api(name="generate")
 def _generate_api(prompt: str, image_path: FileData | None = None, last_image_path: FileData | None = None,
                   canvas: str = DEFAULT_CANVAS, duration: float = 5, steps: int = 6, seed: float = 42,
-                  upsample: bool = False, use_lora: bool = True, lora: str = "", request: Request = None) -> tuple[FileData, str, str]:
+                  upsample: bool = False, use_lora: bool = True, lora: str = "", mode: str = "basic",
+                  reference_images: list[FileData] | None = None, reference_videos: list[FileData] | None = None,
+                  reference_audios: list[FileData] | None = None, custom_loras: str = "[]",
+                  request: Request = None) -> tuple[FileData, str, str]:
     """Generate a video with a synchronized soundtrack. Returns (video, report, refined prompt).
     `lora` selects the turbo LoRA: `larry` (default), `larry_v4`, `lightx`, or `off`. The legacy `use_lora` bool
     still works when `lora` is empty. `steps` is honored as supplied; `/studio-config` lists suggested values.
     """
     # `request` is injected by the event system, not an API input; its x-ip-token bills the conditioner to the caller.
     ip_token = request.headers.get("x-ip-token") if request is not None else None
-    return generate(prompt, image_path, last_image_path, canvas, duration, steps, seed, upsample, use_lora, lora, ip_token=ip_token)
+    return generate(prompt, image_path, last_image_path, canvas, duration, steps, seed, upsample, use_lora, lora,
+                    ip_token=ip_token, mode=mode, reference_images=reference_images, reference_videos=reference_videos,
+                    reference_audios=reference_audios, custom_loras=custom_loras)
+
+
+@app.api(name="inspect_lora")
+def inspect_lora(source: str, filename: str = "", revision: str = "") -> dict:
+    """List safetensors files in a Hugging Face model repo; does not download the weights."""
+    from h3_custom_lora import inspect_source
+
+    return inspect_source(source, filename, revision or None)
+
+
+@app.api(name="reference_plan")
+def reference_plan(reference_images: list[FileData] | None = None, reference_videos: list[FileData] | None = None,
+                   reference_audios: list[FileData] | None = None) -> dict:
+    """Inspect uploads and reference tags without booking a GPU."""
+    from h3_reference import grouped_references
+
+    refs = grouped_references(reference_images, reference_audios, reference_videos)
+    return {"references": [{key: value for key, value in entry.items() if key != "path"} for entry in refs],
+            "order": "images, audio, videos", "experimental": True}
 
 
 @app.get("/status")
@@ -420,24 +528,47 @@ def studio_status():
 @app.get("/studio-config")
 def studio_config():
     """The canvas table and slider ranges, so the frontend never hardcodes a label the backend would reject."""
-    import h3_lora
+    import h3_custom_lora
+    import h3_reference
 
     state = getattr(PIPE.transformer, "_lora_state", None) if PIPE is not None else None
     sets = state["sets"] if state else {}
+    loras = {
+        **{name: {"label": spec["display_name"], "source": spec["label"], "steps": spec["steps"]}
+           for name, spec in sets.items()},
+        "off": {"label": "Off (base model)", "steps": 28},
+    }
+    default_lora = state["active"] if state else "off"
+    common = {"min_duration": MIN_UI_DURATION, "max_duration": MAX_UI_DURATION,
+              "default_canvas": DEFAULT_CANVAS, "loras": loras}
     return {
         "canvases": list(CANVASES),
         "default_canvas": DEFAULT_CANVAS,
         "min_duration": MIN_UI_DURATION,
         "max_duration": MAX_UI_DURATION,
-        # The LoRA dropdown: value -> {label, suggested steps}.
-        "loras": {
-            **{
-                name: {"label": spec["display_name"], "source": spec["label"], "steps": spec["steps"]}
-                for name, spec in sets.items()
-            },
-            "off": {"label": "Off (base model)", "steps": 28},
+        "loras": loras,
+        "default_lora": default_lora,
+        "modes": [{"id": "basic", "label": "Text / keyframes"},
+                  {"id": "reference", "label": "Multimodal references", "experimental": True}],
+        "mode_settings": {
+            "basic": {**common, "default_lora": default_lora, "default_steps": loras[default_lora]["steps"]},
+            "reference": {**common, "default_lora": "off", "default_steps": 28},
         },
-        "default_lora": state["active"] if state else "off",
+        "capabilities": {
+            "reference": {"enabled": REF_PIPE is not None, "experimental": True,
+                          "reason": "Reference workflow is still loading" if REF_PIPE is None else "",
+                          "notice": "Uses the current model weights. Reference generation quality is experimental.",
+                          "max_images": 9, "max_videos": 3, "max_audios": 3,
+                          "max_total": h3_reference.MAX_REFERENCES,
+                          "max_file_mb": h3_reference.MAX_FILE_BYTES // 1024**2,
+                          "max_total_mb": h3_reference.MAX_TOTAL_BYTES // 1024**2},
+            "custom_loras": {"enabled": True},
+        },
+        "custom_lora_limits": {
+            "max_count": h3_custom_lora.MAX_ADAPTERS, "min_strength": -2, "max_strength": 2,
+            "max_file_mb": h3_custom_lora.MAX_FILE_BYTES // 1024**2,
+            "max_total_mb": h3_custom_lora.MAX_STACK_BYTES // 1024**2,
+        },
     }
 
 

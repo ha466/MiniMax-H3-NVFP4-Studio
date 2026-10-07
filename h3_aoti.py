@@ -27,6 +27,7 @@ BLOCK_CONTAINER = "transformer_blocks"
 # to 2 (from step 1, sigmas diverged), and the block gathers from `3 * rows`, so the row count is part of the compiled
 # shape and is pinned by padding on both sides of the compile. Must match the package's `H3_AOTI_TEMB_ROWS`.
 TEMB_ROWS = int(os.environ.get("H3_AOTI_TEMB_ROWS", "4"))
+MIN_SEQUENCE_ROWS, MAX_SEQUENCE_ROWS = 2048, 262144
 
 _LOADED: WeakSet = WeakSet()
 _RUNTIME_STATUS = ("requested", "waiting for model initialization") if AOTI else ("off", "")
@@ -155,6 +156,11 @@ def patch_blocks(transformer, package_dir) -> None:
         bound: dict = {}
 
         def forward(hidden_states, temb, *rest, _block=block, _bound=bound):
+            if AOTI_SHAPE == "dynamic" and not MIN_SEQUENCE_ROWS <= hidden_states.shape[1] <= MAX_SEQUENCE_ROWS:
+                raise ValueError(
+                    f"This AoTI package supports {MIN_SEQUENCE_ROWS:,}–{MAX_SEQUENCE_ROWS:,} sequence rows; "
+                    f"received {hidden_states.shape[1]:,}. Reduce reference count, output duration or resolution."
+                )
             try:
                 signature = _weight_signature(_block)
                 refresh = not _bound or signature != _bound["signature"]
@@ -280,7 +286,7 @@ def export_block(pipe, height: int, width: int, num_frames: int, prompt: str):
     # padless sequences these pipelines build. Only the sequence is dynamic: `torch.export` specializes size-1
     # dimensions unconditionally, so a `Dim` on `temb`'s rows cannot be expressed at all.
     if AOTI_SHAPE == "dynamic":
-        sequence = torch.export.Dim("sequence", min=2048, max=262144)
+        sequence = torch.export.Dim("sequence", min=MIN_SEQUENCE_ROWS, max=MAX_SEQUENCE_ROWS)
         dynamic_shapes = ({1: sequence}, None, {0: sequence}, ({0: sequence}, {0: sequence}), None)
         dynamic_shapes = dynamic_shapes[: len(call.args)]
     else:

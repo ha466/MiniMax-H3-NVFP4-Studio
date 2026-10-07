@@ -1,480 +1,2618 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MiniMax-H3 Studio</title>
-<style>
-  :root {
-    --bg: #0b0d10;
-    --panel: #12151a;
-    --panel-2: #171b21;
-    --edge: #23282f;
-    --edge-hi: #31383f;
-    --text: #e8eaed;
-    --dim: #9aa3ad;
-    --faint: #5c6670;
-    --accent: #f59e0b;
-    --accent-dim: #92610a;
-    --go: #22c55e;
-    --err: #ef4444;
-    --mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
-  }
-  * { margin: 0; box-sizing: border-box; }
-  body {
-    background: var(--bg); color: var(--text);
-    font: 14px/1.5 -apple-system, "Segoe UI", Inter, Roboto, sans-serif;
-    height: 100vh; display: flex; flex-direction: column; overflow: hidden;
-  }
-
-  /* ---- top bar ---- */
-  header {
-    display: flex; align-items: center; gap: 14px;
-    padding: 0 18px; height: 52px; flex: none;
-    background: var(--panel); border-bottom: 1px solid var(--edge);
-  }
-  .logo { font-weight: 700; letter-spacing: .4px; font-size: 15px; }
-  .logo b { color: var(--accent); }
-  .logo span { color: var(--faint); font-weight: 400; margin-left: 8px; font-size: 12px; }
-  header .links { margin-left: auto; display: flex; gap: 14px; align-items: center; }
-  header a { color: var(--dim); text-decoration: none; font-size: 12px; }
-  header a:hover { color: var(--text); }
-  #status-pill {
-    display: flex; align-items: center; gap: 7px;
-    font: 11px var(--mono); color: var(--dim);
-    border: 1px solid var(--edge); border-radius: 99px; padding: 4px 12px;
-    max-width: 46vw; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  }
-  #status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; animation: pulse 1.2s infinite; }
-  #status-pill.ready #status-dot { background: var(--go); animation: none; }
-  #status-pill.error #status-dot { background: var(--err); animation: none; }
-  @keyframes pulse { 50% { opacity: .35; } }
-
-  main { flex: 1; display: flex; min-height: 0; }
-
-  /* ---- control deck ---- */
-  aside {
-    width: 340px; flex: none; overflow-y: auto;
-    background: var(--panel); border-right: 1px solid var(--edge);
-    padding: 16px; display: flex; flex-direction: column; gap: 14px;
-  }
-  .deck-label {
-    font: 10px var(--mono); letter-spacing: 1.5px; color: var(--faint);
-    text-transform: uppercase; margin-bottom: 6px;
-  }
-  textarea, select, input[type=number] {
-    width: 100%; background: var(--panel-2); color: var(--text);
-    border: 1px solid var(--edge); border-radius: 8px;
-    padding: 10px 12px; font: 13px/1.5 inherit; resize: vertical;
-  }
-  textarea:focus, select:focus, input:focus { outline: none; border-color: var(--accent-dim); }
-  textarea { min-height: 96px; }
-
-  .dropzone {
-    border: 1.5px dashed var(--edge-hi); border-radius: 8px;
-    min-height: 74px; display: flex; align-items: center; justify-content: center;
-    color: var(--faint); font-size: 12px; cursor: pointer; position: relative;
-    overflow: hidden; text-align: center; padding: 6px; transition: border-color .15s;
-  }
-  .dropzone:hover, .dropzone.drag { border-color: var(--accent); color: var(--dim); }
-  .dropzone img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
-  .dropzone .clear {
-    position: absolute; top: 4px; right: 6px; z-index: 2; color: #fff;
-    background: rgba(0,0,0,.6); border-radius: 4px; padding: 0 6px; font-size: 14px; display: none;
-  }
-  .dropzone.filled .clear { display: block; }
-  .frames-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-
-  .check { display: flex; align-items: center; gap: 8px; color: var(--dim); font-size: 13px; cursor: pointer; }
-  .check input { accent-color: var(--accent); }
-
-  details { border: 1px solid var(--edge); border-radius: 8px; background: var(--panel-2); }
-  summary {
-    padding: 9px 12px; cursor: pointer; font: 11px var(--mono);
-    letter-spacing: 1px; color: var(--dim); text-transform: uppercase; user-select: none;
-  }
-  details .body { padding: 4px 12px 12px; display: flex; flex-direction: column; gap: 12px; }
-  .slider-row { display: flex; justify-content: space-between; font-size: 12px; color: var(--dim); margin-bottom: 2px; }
-  .slider-row output { font-family: var(--mono); color: var(--text); }
-  input[type=range] { width: 100%; accent-color: var(--accent); }
-
-  #run {
-    margin-top: auto; border: none; border-radius: 8px; padding: 13px;
-    background: var(--accent); color: #111; font: 700 14px inherit;
-    letter-spacing: .5px; cursor: pointer; transition: filter .15s, opacity .15s;
-  }
-  #run:hover:not(:disabled) { filter: brightness(1.1); }
-  #run:disabled { opacity: .45; cursor: not-allowed; }
-
-  /* ---- stage ---- */
-  section.stage { flex: 1; display: flex; flex-direction: column; min-width: 0; }
-  .monitor-wrap {
-    flex: 1; display: flex; align-items: center; justify-content: center;
-    padding: 22px; min-height: 0;
-    background: radial-gradient(ellipse at 50% 40%, #10141a 0%, var(--bg) 75%);
-  }
-  .monitor {
-    position: relative; max-width: 100%; max-height: 100%;
-    border: 1px solid var(--edge-hi); border-radius: 10px; overflow: hidden;
-    background: #000; box-shadow: 0 24px 70px rgba(0,0,0,.55);
-    display: flex; align-items: center; justify-content: center;
-  }
-  .monitor video { display: block; max-width: 100%; max-height: calc(100vh - 220px); }
-  .monitor .placeholder {
-    position: absolute; inset: 0; display: flex; flex-direction: column;
-    align-items: center; justify-content: center; gap: 10px; color: var(--faint);
-    font: 12px var(--mono); letter-spacing: 1px; text-align: center; padding: 20px;
-  }
-  .monitor .placeholder .rec { width: 46px; height: 46px; border: 1.5px solid var(--edge-hi); border-radius: 50%;
-    display: flex; align-items: center; justify-content: center; }
-  .monitor .placeholder .rec::after { content: ""; width: 14px; height: 14px; border-radius: 50%; background: var(--edge-hi); }
-  .monitor.hidden-video video { display: none; }
-
-  /* ---- transport / report bar ---- */
-  .transport {
-    flex: none; border-top: 1px solid var(--edge); background: var(--panel);
-    padding: 10px 18px; display: flex; align-items: center; gap: 16px;
-    font: 12px var(--mono); color: var(--dim); min-height: 44px;
-  }
-  #job-state { color: var(--accent); }
-  #job-state.done { color: var(--go); }
-  #job-state.failed { color: var(--err); }
-  #report { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
-  #elapsed { color: var(--faint); flex: none; }
-
-  #bar-track {
-    flex: none; width: 180px; height: 6px; border-radius: 3px;
-    background: var(--edge); overflow: hidden; position: relative;
-  }
-  #bar { height: 100%; width: 0%; border-radius: 3px; background: var(--accent); transition: width .4s linear; }
-  #bar.indeterminate { width: 40%; animation: slide 1.2s ease-in-out infinite; }
-  @keyframes slide { 0% { margin-left: -40%; } 100% { margin-left: 100%; } }
-
-  #refined-bar {
-    flex: none; display: none; border-top: 1px solid var(--edge);
-    background: var(--panel-2); padding: 10px 18px; font-size: 12px; color: var(--dim);
-    max-height: 110px; overflow-y: auto;
-  }
-  #refined-bar b { color: var(--faint); font: 10px var(--mono); letter-spacing: 1px; text-transform: uppercase; display: block; margin-bottom: 4px; }
-
-  .examples { display: flex; flex-direction: column; gap: 6px; }
-  .examples button {
-    text-align: left; background: var(--panel-2); border: 1px solid var(--edge);
-    color: var(--dim); border-radius: 6px; padding: 7px 10px; font-size: 12px; cursor: pointer;
-  }
-  .examples button:hover { color: var(--text); border-color: var(--edge-hi); }
-
-  @media (max-width: 860px) {
-    body { height: 100dvh; overflow: hidden; }
-    main { flex-direction: column; overflow-y: auto; -webkit-overflow-scrolling: touch; }
-
-    /* Stage first, controls below: the monitor is what a phone user came for. */
-    section.stage { order: -1; flex: none; }
-    .monitor-wrap { padding: 12px; }
-    .monitor video { max-height: 38vh; }
-    .monitor .placeholder { position: static; padding: 42px 16px; }
-
-    aside {
-      width: 100%; flex: none; overflow: visible;
-      border-right: none; border-top: 1px solid var(--edge);
-      padding: 14px 14px 90px; /* room for the sticky run button */
-    }
-    #run {
-      position: sticky; bottom: 12px; z-index: 5;
-      padding: 15px; font-size: 15px;
-      box-shadow: 0 8px 24px rgba(0,0,0,.5);
-    }
-
-    /* Touch targets + kill iOS auto-zoom on focus (needs >=16px). */
-    textarea, select, input[type=number] { font-size: 16px; }
-    .dropzone { min-height: 92px; }
-    .check { padding: 6px 0; }
-    summary { padding: 12px; }
-    input[type=range] { height: 28px; }
-
-    header { padding: 0 12px; gap: 10px; }
-    .logo span { display: none; }
-    #status-pill { max-width: 38vw; padding: 4px 9px; }
-    header .links a { display: none; }
-    header .links #status-pill { display: flex; }
-
-    .transport { flex-wrap: wrap; gap: 8px 12px; padding: 10px 12px; }
-    #bar-track { flex: 1 1 100%; order: -1; width: auto; height: 5px; }
-    #report { white-space: normal; flex: 1 1 60%; font-size: 11px; }
-    #refined-bar { max-height: 80px; }
-  }
-  @media (max-width: 400px) {
-    .frames-row { grid-template-columns: 1fr; }
-  }
-</style>
-</head>
-<body>
-
-<header>
-  <div class="logo">MiniMax-<b>H3</b> Studio<span>video + synchronized soundtrack · turbo LoRA</span></div>
-  <div class="links">
-    <div id="status-pill"><span id="status-dot"></span><span id="status-text">connecting…</span></div>
-    <a href="https://huggingface.co/MiniMaxAI/MiniMax-H3" target="_blank" rel="noopener">model</a>
-    <a href="https://huggingface.co/larryvrh/MiniMax-H3-Turbo-Lora" target="_blank" rel="noopener">turbo lora</a>
-  </div>
-</header>
-
-<main>
-  <aside>
-    <div>
-      <div class="deck-label">Prompt</div>
-      <textarea id="prompt" spellcheck="false">A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot</textarea>
-    </div>
-    <div>
-      <div class="deck-label">Turbo LoRA</div>
-      <select id="lora"></select>
-    </div>
-    <label class="check"><input type="checkbox" id="upsample"> Upsample prompt</label>
-
-    <div>
-      <div class="deck-label">Keyframes (optional)</div>
-      <div class="frames-row">
-        <div class="dropzone" id="dz-first">First frame<span class="clear">×</span></div>
-        <div class="dropzone" id="dz-last">Last frame<span class="clear">×</span></div>
-      </div>
-    </div>
-
-    <details open>
-      <summary>Shot settings</summary>
-      <div class="body">
-        <div>
-          <div class="deck-label">Canvas</div>
-          <select id="canvas"></select>
-        </div>
-        <div>
-          <div class="slider-row"><span>Duration</span><output id="duration-out">5 s</output></div>
-          <input type="range" id="duration" min="2" max="14" step="1" value="5">
-        </div>
-        <div>
-          <div class="slider-row"><span>Steps</span><output id="steps-out">6</output></div>
-          <input type="range" id="steps" min="2" max="40" step="1" value="6">
-        </div>
-        <div>
-          <div class="deck-label">Seed</div>
-          <input type="number" id="seed" value="42" step="1">
-        </div>
-      </div>
-    </details>
-
-    <div>
-      <div class="deck-label">Examples</div>
-      <div class="examples" id="examples"></div>
-    </div>
-
-    <button id="run">▶&nbsp; Generate</button>
-  </aside>
-
-  <section class="stage">
-    <div class="monitor-wrap">
-      <div class="monitor hidden-video" id="monitor">
-        <video id="video" controls playsinline></video>
-        <div class="placeholder" id="placeholder">
-          <div class="rec"></div>
-          <div>STANDBY — CUT A PROMPT AND ROLL</div>
-        </div>
-      </div>
-    </div>
-    <div id="refined-bar"><b>Upsampled prompt</b><span id="refined"></span></div>
-    <div class="transport">
-      <span id="job-state">IDLE</span>
-      <div id="bar-track"><div id="bar"></div></div>
-      <span id="report"></span>
-      <span id="elapsed"></span>
-    </div>
-  </section>
-</main>
-
-<input type="file" id="file-first" accept="image/*" hidden>
-<input type="file" id="file-last" accept="image/*" hidden>
-
-<script type="module">
-// @gradio/client is REQUIRED here (not plain fetch): it forwards the HF iframe auth headers that ZeroGPU
-// quota handling depends on — without them every booking lands on the pod IP's shared quota.
-import { Client, handle_file } from "https://cdn.jsdelivr.net/npm/@gradio/client/dist/index.min.js";
-
-const $ = (id) => document.getElementById(id);
-const state = { first: null, last: null, busy: false, timer: null };
-
-/* ---- config + status ---- */
-fetch("/studio-config").then(r => r.json()).then(cfg => {
-  const sel = $("canvas");
-  for (const label of cfg.canvases) {
-    const o = document.createElement("option");
-    o.value = o.textContent = label;
-    if (label === cfg.default_canvas) o.selected = true;
-    sel.appendChild(o);
-  }
-  $("duration").min = cfg.min_duration; $("duration").max = cfg.max_duration;
-
-  const loraSel = $("lora");
-  for (const [value, spec] of Object.entries(cfg.loras)) {
-    const o = document.createElement("option");
-    o.value = value;
-    o.textContent = spec.label;
-    o.title = spec.source || spec.label;
-    if (value === cfg.default_lora) o.selected = true;
-    loraSel.appendChild(o);
-  }
-  // Each LoRA has a design point: suggest it on switch (the slider stays free).
-  const suggestSteps = () => {
-    const spec = cfg.loras[loraSel.value];
-    if (spec && spec.steps) { $("steps").value = spec.steps; $("steps-out").textContent = spec.steps; }
-  };
-  loraSel.addEventListener("change", suggestSteps);
-  suggestSteps();
-});
-
-async function pollStatus() {
-  try {
-    const s = await (await fetch("/status")).json();
-    const pill = $("status-pill");
-    $("status-text").textContent = s.status.replace(/[*`]/g, "");
-    pill.classList.toggle("ready", s.ready);
-    pill.classList.toggle("error", !s.ready && /failed/i.test(s.status));
-    if (s.ready) return;
-  } catch (e) { /* still booting */ }
-  setTimeout(pollStatus, 5000);
-}
-pollStatus();
-
-/* ---- sliders ---- */
-const bind = (id, fmt) => $(id).addEventListener("input", e => $(id + "-out").textContent = fmt(e.target.value));
-bind("duration", v => v + " s");
-bind("steps", v => v);
-
-/* ---- dropzones ---- */
-function wireDropzone(dzId, inputId, key) {
-  const dz = $(dzId), input = $(inputId);
-  const set = (file) => {
-    if (!file) return;
-    state[key] = file;
-    const img = document.createElement("img");
-    img.src = URL.createObjectURL(file);
-    dz.appendChild(img);
-    dz.classList.add("filled");
-  };
-  dz.addEventListener("click", (e) => {
-    if (e.target.classList.contains("clear")) {
-      state[key] = null; dz.classList.remove("filled");
-      dz.querySelector("img")?.remove(); input.value = "";
-    } else input.click();
-  });
-  input.addEventListener("change", () => set(input.files[0]));
-  dz.addEventListener("dragover", e => { e.preventDefault(); dz.classList.add("drag"); });
-  dz.addEventListener("dragleave", () => dz.classList.remove("drag"));
-  dz.addEventListener("drop", e => { e.preventDefault(); dz.classList.remove("drag"); set(e.dataTransfer.files[0]); });
-}
-wireDropzone("dz-first", "file-first", "first");
-wireDropzone("dz-last", "file-last", "last");
-
-/* ---- examples ---- */
-const EXAMPLES = [
-  ["A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot", "1344x768 · 16:9 full"],
-  ["A busy night market, neon signs reflecting in puddles, sizzling street food", "768x1344 · 9:16 full"],
-  ["A cellist playing a slow melody in an empty concert hall", "768x768 · 1:1 full"],
-  ["Waves crashing against basalt cliffs at golden hour, gulls crying overhead", "1152x640 · 16:9"],
-];
-for (const [p, c] of EXAMPLES) {
-  const b = document.createElement("button");
-  b.textContent = p.length > 60 ? p.slice(0, 60) + "…" : p;
-  b.title = p;
-  b.onclick = () => { $("prompt").value = p; $("canvas").value = c; };
-  $("examples").appendChild(b);
-}
-
-/* ---- generate ---- */
-const client = await Client.connect(window.location.origin, { events: ["data", "status"] });
-
-function setJob(label, cls) {
-  const el = $("job-state");
-  el.textContent = label; el.className = cls || "";
-}
-
-function setBar(pct) {
-  const bar = $("bar");
-  if (pct === null) { bar.className = "indeterminate"; return; }
-  bar.className = "";
-  bar.style.width = Math.max(0, Math.min(100, pct)) + "%";
-}
-
-$("run").addEventListener("click", async () => {
-  if (state.busy) return;
-  const prompt = $("prompt").value.trim();
-  if (!prompt) { setJob("FAILED", "failed"); $("report").textContent = "a prompt is required"; return; }
-
-  state.busy = true;
-  $("run").disabled = true;
-  $("refined-bar").style.display = "none";
-  $("report").textContent = "";
-  setJob("ROLLING", "");
-  const t0 = Date.now();
-  state.timer = setInterval(() => $("elapsed").textContent = ((Date.now() - t0) / 1000).toFixed(0) + "s", 500);
-
-  try {
-    const submission = client.submit("/generate", {
-      prompt,
-      image_path: state.first ? handle_file(state.first) : null,
-      last_image_path: state.last ? handle_file(state.last) : null,
-      canvas: $("canvas").value,
-      duration: Number($("duration").value),
-      steps: Number($("steps").value),
-      seed: Number($("seed").value),
-      upsample: $("upsample").checked,
-      lora: $("lora").value,
-    });
-    let data = null;
-    for await (const msg of submission) {
-      if (msg.type === "status") {
-        if (msg.stage === "pending") {
-          setJob(msg.position != null ? `QUEUED #${msg.position + 1}` : "QUEUED");
-          setBar(null);
-        } else if (msg.stage === "generating") {
-          setJob("ROLLING");
-          // ETA comes from the queue's booking estimate; blend it with our own elapsed timer.
-          if (msg.eta != null && msg.eta > 0) {
-            const elapsed = (Date.now() - t0) / 1000;
-            setBar(100 * elapsed / (elapsed + msg.eta));
-          } else setBar(null);
-        } else if (msg.stage === "error") {
-          throw new Error(msg.message || "generation failed");
-        }
-      } else if (msg.type === "data") {
-        data = msg.data;
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#101313" />
+    <title>MiniMax-H3 Studio</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #101313;
+        --panel: #191d1d;
+        --inset: #111515;
+        --edge: #303838;
+        --text: #edf2ed;
+        --muted: #a2b1a7;
+        --accent: #c6ed9d;
+        --accent-ink: #162210;
+        --warn: #f2c782;
+        --error: #ffaaa7;
+        --radius: 16px;
+        font:
+          14px/1.6 Inter,
+          "Segoe UI",
+          "Microsoft YaHei",
+          sans-serif;
       }
-    }
-    if (!data) throw new Error("the backend returned no data");
-    // Server mode returns the tuple as ONE Api output: unwrap [[video, report, refined]] too.
-    if (data.length === 1 && Array.isArray(data[0])) data = data[0];
-    const [video, report, refined] = data;
-    // FileData may carry only `path`; resolve those through Gradio's file route.
-    const videoUrl = (video && (video.url || (video.path && `/gradio_api/file=${video.path}`)))
-      || (typeof video === "string" && `/gradio_api/file=${video}`);
-    if (!videoUrl) throw new Error("the backend returned no video reference");
-    $("video").src = videoUrl;
-    $("monitor").classList.remove("hidden-video");
-    $("placeholder").style.display = "none";
-    $("report").textContent = report;
-    if (refined) {
-      $("refined").textContent = refined;
-      $("refined-bar").style.display = "block";
-    }
-    setJob("DONE", "done");
-    setBar(100);
-  } catch (e) {
-    setJob("FAILED", "failed");
-    setBar(0);
-    $("report").textContent = (e && e.message) ? e.message.slice(0, 300) : String(e);
-  } finally {
-    clearInterval(state.timer);
-    state.busy = false;
-    $("run").disabled = false;
-  }
-});
-</script>
-</body>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+      }
+      button,
+      input,
+      select,
+      textarea {
+        font: inherit;
+      }
+      button,
+      a,
+      input,
+      select,
+      textarea,
+      summary {
+        -webkit-tap-highlight-color: transparent;
+      }
+      button,
+      a,
+      input,
+      select,
+      textarea,
+      summary {
+        outline-offset: 4px;
+      }
+      :focus-visible {
+        outline: 2px solid var(--accent);
+      }
+      button {
+        cursor: pointer;
+      }
+      button:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      a {
+        color: var(--accent);
+        text-decoration: none;
+      }
+      a:hover {
+        text-decoration: underline;
+      }
+      header {
+        min-height: 76px;
+        padding: 16px clamp(18px, 4vw, 60px);
+        display: flex;
+        gap: 20px;
+        align-items: center;
+        justify-content: space-between;
+        border-bottom: 1px solid var(--edge);
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+      .mark {
+        width: 36px;
+        height: 36px;
+        display: grid;
+        place-items: center;
+        background: var(--accent);
+        color: var(--accent-ink);
+        border-radius: 10px;
+        font-size: 14px;
+        font-weight: 800;
+        letter-spacing: -1px;
+      }
+      h1 {
+        font-size: 17px;
+        margin: 0;
+        letter-spacing: 0.3px;
+      }
+      .subtitle {
+        color: var(--muted);
+        font-size: 11px;
+        letter-spacing: 1.4px;
+      }
+      .header-end,
+      .row,
+      .between,
+      .actions {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .between {
+        justify-content: space-between;
+      }
+      .header-end > a {
+        color: var(--muted);
+        font-size: 12px;
+      }
+      #status-pill {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        color: var(--muted);
+        font-size: 12px;
+        border: 1px solid var(--edge);
+        border-radius: 30px;
+        padding: 7px 12px;
+        max-width: 380px;
+      }
+      #status-text {
+        white-space: nowrap;
+        text-overflow: ellipsis;
+        overflow: hidden;
+      }
+      #status-dot {
+        flex: none;
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--warn);
+      }
+      #status-pill.ready #status-dot {
+        background: var(--accent);
+      }
+      #status-pill.error #status-dot {
+        background: var(--error);
+      }
+      main {
+        max-width: 1560px;
+        margin: 0 auto;
+        padding: 30px clamp(18px, 4vw, 60px) 44px;
+      }
+      .intro {
+        display: flex;
+        gap: 20px;
+        justify-content: space-between;
+        align-items: end;
+        margin-bottom: 22px;
+      }
+      h2 {
+        margin: 0;
+        font-size: 24px;
+        letter-spacing: -0.4px;
+      }
+      .intro p {
+        margin: 5px 0 0;
+        color: var(--muted);
+        font-size: 13px;
+      }
+      .eyebrow {
+        text-transform: uppercase;
+        letter-spacing: 1.8px;
+        font-size: 10px;
+        color: var(--accent);
+        margin-bottom: 6px;
+      }
+      .workspace {
+        display: grid;
+        grid-template-columns: minmax(360px, 0.94fr) minmax(0, 1.06fr);
+        gap: 24px;
+        align-items: start;
+      }
+      fieldset {
+        margin: 0;
+        padding: 0;
+        border: 0;
+        min-width: 0;
+      }
+      .controls {
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+      }
+      .panel {
+        background: var(--panel);
+        border: 1px solid var(--edge);
+        border-radius: var(--radius);
+        padding: 20px;
+        min-width: 0;
+      }
+      .panel-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        margin-bottom: 14px;
+      }
+      h3 {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 650;
+      }
+      .step {
+        display: inline-flex;
+        justify-content: center;
+        align-items: center;
+        width: 22px;
+        height: 22px;
+        border: 1px solid #485347;
+        border-radius: 7px;
+        font-size: 10px;
+        margin-right: 8px;
+        color: var(--accent);
+        vertical-align: 1px;
+      }
+      .hint {
+        color: var(--muted);
+        font-size: 12px;
+        margin: 8px 0 0;
+      }
+      .hint.warn {
+        color: var(--warn);
+      }
+      .tag {
+        color: var(--muted);
+        font-size: 10px;
+        border: 1px solid var(--edge);
+        border-radius: 5px;
+        padding: 2px 6px;
+        white-space: nowrap;
+      }
+      textarea,
+      select,
+      input[type="text"],
+      input[type="number"] {
+        width: 100%;
+        background: var(--inset);
+        border: 1px solid var(--edge);
+        border-radius: 9px;
+        padding: 10px 11px;
+        color: var(--text);
+      }
+      textarea {
+        min-height: 128px;
+        resize: vertical;
+        line-height: 1.65;
+      }
+      input::placeholder,
+      textarea::placeholder {
+        color: #748279;
+      }
+      input[type="checkbox"] {
+        accent-color: var(--accent);
+        width: 16px;
+        height: 16px;
+        margin: 0;
+        flex: none;
+      }
+      input[type="range"] {
+        width: 100%;
+        accent-color: var(--accent);
+        cursor: pointer;
+        margin: 9px 0 0;
+      }
+      label.label {
+        display: block;
+        color: var(--muted);
+        font-size: 12px;
+        margin: 0 0 6px;
+      }
+      .check {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        font-size: 12px;
+        color: var(--muted);
+        cursor: pointer;
+      }
+      .prompt-foot {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        justify-content: space-between;
+        align-items: center;
+        margin-top: 10px;
+      }
+      .examples {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+        margin-top: 14px;
+      }
+      .btn {
+        border: 1px solid var(--edge);
+        border-radius: 8px;
+        background: #222929;
+        color: var(--text);
+        padding: 8px 12px;
+        display: inline-flex;
+        justify-content: center;
+        align-items: center;
+        gap: 6px;
+        text-decoration: none;
+        font-size: 12px;
+      }
+      .btn:hover:not(:disabled) {
+        border-color: #697963;
+        background: #2a332b;
+        text-decoration: none;
+      }
+      .btn.small {
+        font-size: 11px;
+        padding: 5px 9px;
+      }
+      .btn.ghost {
+        background: transparent;
+      }
+      .btn.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: var(--accent-ink);
+        font-weight: 700;
+      }
+      .btn.primary:hover:not(:disabled) {
+        background: #d2f6af;
+      }
+      .btn.danger {
+        color: var(--error);
+      }
+      .segmented {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        background: var(--inset);
+        padding: 4px;
+        border: 1px solid var(--edge);
+        border-radius: 10px;
+        gap: 4px;
+      }
+      .segmented button {
+        padding: 9px 5px;
+        border: 0;
+        background: transparent;
+        color: var(--muted);
+        border-radius: 7px;
+        font-size: 12px;
+      }
+      .segmented button[aria-pressed="true"] {
+        background: #30392e;
+        color: var(--accent);
+      }
+      .frames {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 10px;
+        margin-top: 14px;
+      }
+      .dropzone {
+        min-height: 114px;
+        border: 1px dashed #536050;
+        border-radius: 10px;
+        padding: 16px 10px;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        align-items: center;
+        gap: 4px;
+        color: var(--muted);
+        position: relative;
+        background: var(--inset);
+        text-align: center;
+      }
+      .dropzone.drag {
+        border-color: var(--accent);
+        background: #273220;
+      }
+      .dropzone .plus {
+        font-size: 23px;
+        line-height: 1;
+        font-weight: 300;
+        color: var(--accent);
+      }
+      .dropzone button.upload {
+        position: absolute;
+        inset: 0;
+        background: transparent;
+        border: 0;
+        border-radius: inherit;
+        color: transparent;
+        z-index: 1;
+      }
+      .dropzone .remove {
+        position: absolute;
+        z-index: 3;
+        right: 6px;
+        top: 6px;
+        width: 27px;
+        height: 27px;
+        padding: 0;
+        border-radius: 7px;
+        background: #111e;
+      }
+      .dropzone img {
+        width: 100%;
+        height: 114px;
+        object-fit: contain;
+        border-radius: 6px;
+      }
+      .dropzone .filename {
+        max-width: 100%;
+        overflow: hidden;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+        font-size: 10px;
+      }
+      .dropzone.filled {
+        padding: 6px;
+      }
+      .media-tabs {
+        display: flex;
+        gap: 7px;
+        flex-wrap: wrap;
+        margin: 14px 0 10px;
+      }
+      .media-tabs .btn[aria-selected="true"] {
+        border-color: #798f67;
+        color: var(--accent);
+        background: #293322;
+      }
+      .media-list {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 9px;
+        margin-top: 10px;
+      }
+      .media-card {
+        border: 1px solid var(--edge);
+        border-radius: 9px;
+        background: var(--inset);
+        overflow: hidden;
+        min-width: 0;
+      }
+      .media-card img,
+      .media-card video {
+        display: block;
+        height: 104px;
+        width: 100%;
+        object-fit: contain;
+        background: #0c1010;
+      }
+      .media-card audio {
+        width: 100%;
+        height: 36px;
+        margin: 8px 0;
+      }
+      .media-card .audio-mark {
+        height: 54px;
+        display: grid;
+        place-items: center;
+        color: var(--accent);
+        font-size: 23px;
+        background: #1f281e;
+      }
+      .media-meta {
+        padding: 8px;
+      }
+      .media-name {
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        font-size: 11px;
+        color: var(--muted);
+        margin: 4px 0;
+      }
+      .media-meta .btn {
+        min-height: 28px;
+      }
+      .divider {
+        border: 0;
+        border-top: 1px solid var(--edge);
+        margin: 18px 0;
+      }
+      .lora-list {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        margin: 12px 0;
+      }
+      .lora-card {
+        background: var(--inset);
+        border: 1px solid var(--edge);
+        border-radius: 10px;
+        padding: 12px;
+      }
+      .lora-card.disabled-row {
+        opacity: 0.62;
+      }
+      .lora-card .row {
+        align-items: center;
+      }
+      .lora-card .source {
+        margin-top: 9px;
+        background: #191f1c;
+        font-size: 12px;
+      }
+      .lora-bottom {
+        display: grid;
+        grid-template-columns: 1fr 90px auto;
+        gap: 8px;
+        align-items: end;
+        margin-top: 9px;
+      }
+      .lora-bottom .hint {
+        align-self: center;
+        margin: 0;
+        overflow-wrap: anywhere;
+      }
+      .lora-bottom label {
+        color: var(--muted);
+        font-size: 10px;
+      }
+      .lora-bottom input {
+        padding: 6px 8px;
+      }
+      .lora-name {
+        font-size: 12px;
+        font-weight: 600;
+      }
+      .lora-empty {
+        font-size: 12px;
+        color: var(--muted);
+        padding: 8px 0;
+      }
+      details.panel {
+        padding: 0;
+      }
+      summary {
+        padding: 18px 20px;
+        cursor: pointer;
+        font-size: 14px;
+        font-weight: 650;
+      }
+      .settings-body {
+        padding: 0 20px 20px;
+      }
+      .settings-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 17px 16px;
+      }
+      .wide {
+        grid-column: 1/-1;
+      }
+      .slider-label {
+        display: flex;
+        justify-content: space-between;
+        gap: 10px;
+        font-size: 12px;
+        color: var(--muted);
+      }
+      output {
+        color: var(--text);
+        font-variant-numeric: tabular-nums;
+      }
+      .seed-row {
+        display: flex;
+        gap: 6px;
+      }
+      .seed-row input {
+        min-width: 0;
+      }
+      .run-deck {
+        position: sticky;
+        bottom: 16px;
+        padding: 12px;
+        background: #1a211bf2;
+        border: 1px solid #41513a;
+        border-radius: 12px;
+        box-shadow: 0 8px 35px #0008;
+        z-index: 5;
+        backdrop-filter: blur(12px);
+      }
+      .run-deck .actions {
+        gap: 8px;
+      }
+      #run {
+        width: 100%;
+        min-height: 44px;
+        font-size: 14px;
+      }
+      #cancel {
+        min-height: 44px;
+        flex: none;
+      }
+      #run-hint {
+        margin: 6px 2px 0;
+        font-size: 11px;
+        color: var(--muted);
+      }
+      .stage {
+        position: sticky;
+        top: 22px;
+        min-width: 0;
+      }
+      .stage-heading {
+        margin-bottom: 13px;
+      }
+      .monitor {
+        border: 1px solid var(--edge);
+        border-radius: var(--radius);
+        overflow: hidden;
+        background: radial-gradient(
+          ellipse at 50% 35%,
+          #263124 0%,
+          #101611 65%
+        );
+        width: 100%;
+        min-width: 0;
+        min-height: 300px;
+        aspect-ratio: 16/11;
+        display: grid;
+        place-items: center;
+        position: relative;
+      }
+      .monitor video {
+        display: block;
+        width: 100%;
+        max-height: 64vh;
+        background: #070b08;
+      }
+      .placeholder {
+        width: 100%;
+        min-width: 0;
+        max-width: 360px;
+        padding: 30px 24px;
+        text-align: center;
+      }
+      .placeholder .orb {
+        width: 80px;
+        height: 80px;
+        border: 1px solid #59664e;
+        border-radius: 24px;
+        transform: rotate(-8deg);
+        display: grid;
+        place-items: center;
+        margin: 0 auto 25px;
+        color: var(--accent);
+        background: linear-gradient(135deg, #46553a50, #24342230);
+        font-size: 27px;
+      }
+      .placeholder h3 {
+        font-weight: 500;
+        font-size: 19px;
+        margin-bottom: 8px;
+      }
+      .placeholder p {
+        color: var(--muted);
+        font-size: 12px;
+        margin: 0;
+      }
+      .placeholder .mini-tags {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 6px;
+        margin-top: 22px;
+      }
+      .transport {
+        margin-top: 14px;
+        background: var(--panel);
+        border: 1px solid var(--edge);
+        border-radius: 12px;
+        padding: 15px;
+      }
+      #job-state {
+        font-size: 12px;
+        font-weight: 600;
+      }
+      #job-state.done {
+        color: var(--accent);
+      }
+      #job-state.failed {
+        color: var(--error);
+      }
+      #elapsed {
+        font-size: 11px;
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+      }
+      #bar-track {
+        width: 100%;
+        height: 4px;
+        margin: 12px 0;
+        border-radius: 3px;
+        overflow: hidden;
+        background: var(--edge);
+      }
+      #bar {
+        width: 0;
+        height: 100%;
+        background: var(--accent);
+        transition: width 0.4s;
+        border-radius: 3px;
+      }
+      #bar.indeterminate {
+        width: 35%;
+        animation: slide 1.6s ease-in-out infinite;
+      }
+      @keyframes slide {
+        from {
+          transform: translateX(-100%);
+        }
+        to {
+          transform: translateX(390%);
+        }
+      }
+      #report {
+        font-size: 12px;
+        color: var(--muted);
+        margin: 0;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        max-height: 220px;
+        overflow: auto;
+      }
+      .output-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-top: 13px;
+      }
+      #refined-bar {
+        border: 1px solid var(--edge);
+        border-radius: 12px;
+        background: var(--panel);
+        margin-top: 14px;
+        padding: 15px;
+      }
+      #refined {
+        font-size: 12px;
+        line-height: 1.7;
+        color: var(--muted);
+        margin: 9px 0 0;
+        white-space: pre-wrap;
+        max-height: 190px;
+        overflow: auto;
+      }
+      .stage-note {
+        margin: 16px 4px;
+        color: #82907f;
+        font-size: 11px;
+        line-height: 1.8;
+      }
+      .notice {
+        border: 1px solid #72573a;
+        border-radius: 10px;
+        padding: 12px 14px;
+        margin-bottom: 18px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        background: #30281c;
+        font-size: 12px;
+        color: var(--warn);
+      }
+      .notice.error {
+        color: var(--error);
+        background: #30201e;
+        border-color: #714741;
+      }
+      .notice span {
+        overflow-wrap: anywhere;
+      }
+      #toast {
+        position: fixed;
+        left: 50%;
+        bottom: 24px;
+        transform: translateX(-50%);
+        padding: 10px 16px;
+        background: #e6eedf;
+        color: #172115;
+        box-shadow: 0 8px 30px #0008;
+        border-radius: 9px;
+        z-index: 10;
+        max-width: 90vw;
+        font-size: 12px;
+      }
+      .sr-only {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        white-space: nowrap;
+        border: 0;
+      }
+      @media (max-width: 1050px) {
+        main {
+          padding: 24px;
+        }
+        header {
+          padding: 16px 24px;
+        }
+        .workspace {
+          gap: 18px;
+          grid-template-columns: minmax(340px, 1fr) minmax(0, 1fr);
+        }
+        .panel {
+          padding: 16px;
+        }
+        .header-end > a {
+          display: none;
+        }
+      }
+      @media (max-width: 780px) {
+        header {
+          padding: 13px 16px;
+          gap: 10px;
+        }
+        h1 {
+          font-size: 14px;
+        }
+        .subtitle {
+          font-size: 9px;
+          letter-spacing: 1px;
+        }
+        .mark {
+          width: 32px;
+          height: 32px;
+        }
+        #status-pill {
+          max-width: 35vw;
+          padding: 6px 8px;
+          font-size: 10px;
+        }
+        main {
+          padding: 22px 14px 32px;
+        }
+        h2 {
+          font-size: 22px;
+        }
+        .intro {
+          align-items: start;
+        }
+        .intro p {
+          font-size: 12px;
+          max-width: 280px;
+        }
+        .workspace {
+          grid-template-columns: 1fr;
+        }
+        .stage {
+          position: static;
+        }
+        .monitor {
+          min-height: 240px;
+          aspect-ratio: 16/10;
+        }
+        .monitor video {
+          max-height: 65vh;
+        }
+        .run-deck {
+          bottom: 10px;
+        }
+        textarea,
+        select,
+        input[type="text"],
+        input[type="number"] {
+          font-size: 16px;
+        }
+        .lora-card .source {
+          font-size: 16px;
+        }
+        .btn {
+          min-height: 36px;
+        }
+        .btn.small {
+          min-height: 32px;
+        }
+        .media-tabs .btn {
+          flex: 1;
+        }
+        .stage {
+          scroll-margin-top: 15px;
+        }
+        .intro .tag {
+          display: none;
+        }
+      }
+      @media (max-width: 380px) {
+        .settings-grid {
+          grid-template-columns: 1fr;
+        }
+        .lora-bottom {
+          grid-template-columns: 1fr 76px;
+        }
+        .lora-bottom > .hint {
+          grid-column: 1/-1;
+        }
+        .header-end {
+          max-width: 30%;
+        }
+        #status-pill {
+          max-width: 100%;
+        }
+        .brand {
+          gap: 8px;
+        }
+      }
+      @media (max-width: 780px) {
+        .lora-bottom {
+          grid-template-columns: minmax(0, 1fr) auto;
+        }
+        .lora-bottom > .hint {
+          grid-column: 1/-1;
+        }
+        .panel-head > .tag {
+          font-size: 9px;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        *,
+        *::before,
+        *::after {
+          animation: none !important;
+          transition: none !important;
+          scroll-behavior: auto !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <div class="mark" aria-hidden="true">H3</div>
+        <div>
+          <h1>MiniMax-H3 Studio</h1>
+          <div class="subtitle">VIDEO + SOUND · CREATIVE STUDIO</div>
+        </div>
+      </div>
+      <div class="header-end">
+        <a
+          href="https://huggingface.co/MiniMaxAI/MiniMax-H3"
+          target="_blank"
+          rel="noopener"
+          >Model docs ↗</a
+        >
+        <div id="status-pill" role="status">
+          <span id="status-dot"></span
+          ><span id="status-text">Connecting to service</span>
+        </div>
+      </div>
+    </header>
+    <main>
+      <div class="intro">
+        <div>
+          <div class="eyebrow">Make the scene yours</div>
+          <h2>Your vision. In motion.</h2>
+          <p>
+            Describe a scene, mix your references, and make it yours with LoRAs.
+          </p>
+        </div>
+        <span class="tag">MiniMax-H3 · 24 FPS</span>
+      </div>
+      <div id="notice" class="notice" role="alert" hidden>
+        <span id="notice-text"></span
+        ><button class="btn small" id="retry" type="button">Reconnect</button>
+      </div>
+      <div class="workspace">
+        <div class="controls">
+          <fieldset id="editor" class="controls">
+            <section class="panel">
+              <div class="panel-head">
+                <h3>
+                  <span class="step">01</span
+                  ><label for="prompt">Describe your scene</label>
+                </h3>
+                <span class="tag">VISUAL + SOUND</span>
+              </div>
+              <textarea
+                id="prompt"
+                spellcheck="false"
+                placeholder="Describe the subject, action, setting, camera movement, and sound. Insert media tags to refer to your uploaded references."
+              >
+A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot</textarea
+              >
+              <div class="prompt-foot">
+                <label class="check"
+                  ><input type="checkbox" id="upsample" />Enhance prompt</label
+                ><span class="hint" style="margin: 0"
+                  >Ctrl / ⌘ + Enter to generate</span
+                >
+              </div>
+              <div
+                class="examples"
+                id="examples"
+                aria-label="Prompt examples"
+              ></div>
+            </section>
+            <section class="panel">
+              <div class="panel-head">
+                <h3><span class="step">02</span>Reference media</h3>
+                <span class="tag">OPTIONAL</span>
+              </div>
+              <div class="segmented" role="group" aria-label="Generation mode">
+                <button id="mode-basic" type="button" aria-pressed="true">
+                  Basic / keyframes</button
+                ><button
+                  id="mode-reference"
+                  type="button"
+                  aria-pressed="false"
+                  disabled
+                >
+                  Mixed references
+                </button>
+              </div>
+              <p id="mode-hint" class="hint">
+                Start from text alone, or use a first and last frame to guide
+                the shot.
+              </p>
+              <div id="basic-panel">
+                <div class="frames">
+                  <div class="dropzone" id="dz-first">
+                    <span class="plus" aria-hidden="true">＋</span
+                    ><span>Add first frame</span
+                    ><span class="hint" style="margin: 0"
+                      >Drop or choose an image</span
+                    ><button
+                      class="upload"
+                      type="button"
+                      aria-label="Choose first frame image"
+                    ></button
+                    ><button
+                      class="btn remove danger"
+                      type="button"
+                      aria-label="Remove first frame"
+                      hidden
+                    >
+                      ×
+                    </button>
+                  </div>
+                  <div class="dropzone" id="dz-last">
+                    <span class="plus" aria-hidden="true">＋</span
+                    ><span>Add last frame</span
+                    ><span class="hint" style="margin: 0"
+                      >Drop or choose an image</span
+                    ><button
+                      class="upload"
+                      type="button"
+                      aria-label="Choose last frame image"
+                    ></button
+                    ><button
+                      class="btn remove danger"
+                      type="button"
+                      aria-label="Remove last frame"
+                      hidden
+                    >
+                      ×
+                    </button>
+                  </div>
+                </div>
+                <p class="hint">
+                  Images are cropped to a supported aspect ratio. The report
+                  lists the final canvas.
+                </p>
+              </div>
+              <div id="reference-panel" hidden>
+                <div
+                  class="media-tabs"
+                  role="tablist"
+                  aria-label="Reference media types"
+                >
+                  <button
+                    type="button"
+                    class="btn small"
+                    id="tab-images"
+                    role="tab"
+                    aria-selected="true"
+                    aria-controls="media-panel"
+                  >
+                    Images <span id="count-images">0</span></button
+                  ><button
+                    type="button"
+                    class="btn small"
+                    id="tab-videos"
+                    role="tab"
+                    aria-selected="false"
+                    aria-controls="media-panel"
+                  >
+                    Videos <span id="count-videos">0</span></button
+                  ><button
+                    type="button"
+                    class="btn small"
+                    id="tab-audios"
+                    role="tab"
+                    aria-selected="false"
+                    aria-controls="media-panel"
+                  >
+                    Audio <span id="count-audios">0</span>
+                  </button>
+                </div>
+                <div
+                  id="media-panel"
+                  role="tabpanel"
+                  aria-labelledby="tab-images"
+                >
+                  <div class="dropzone" id="dz-reference">
+                    <span class="plus" aria-hidden="true">＋</span
+                    ><span id="reference-upload-label"
+                      >Add reference images</span
+                    ><span
+                      id="reference-limit"
+                      class="hint"
+                      style="margin: 0"
+                    ></span
+                    ><button
+                      class="upload"
+                      type="button"
+                      id="upload-reference"
+                      aria-label="Choose reference images, multiple files allowed"
+                    ></button>
+                  </div>
+                  <div class="media-list" id="media-list"></div>
+                </div>
+                <p class="hint">
+                  Mix all three media types; include at least one image or
+                  video. Click a media tag to insert it into your prompt. Each
+                  video or audio clip must be 2–15 seconds, with at most 15
+                  seconds per media type.
+                </p>
+                <p class="hint">
+                  Audio uploads use tags such as &lt;Audio 1&gt;. Video
+                  soundtracks follow uploaded audio in the audio numbering.
+                  Check your tags after removing media.
+                </p>
+                <p class="hint warn" id="reference-experimental">
+                  Experimental: reuses the current model weights. Reference
+                  quality needs testing. Start with Turbo off and 28 steps.
+                </p>
+              </div>
+              <p id="reference-unavailable" class="hint warn" hidden></p>
+            </section>
+            <section class="panel">
+              <div class="panel-head">
+                <h3><span class="step">03</span>Sampling & LoRAs</h3>
+                <span class="tag">INDEPENDENT LAYERS</span>
+              </div>
+              <label class="label" for="lora">Turbo acceleration LoRA</label
+              ><select id="lora" disabled>
+                <option>Loading model options…</option>
+              </select>
+              <div class="between" style="margin-top: 8px">
+                <span id="lora-hint" class="hint" style="margin: 0"
+                  >Your acceleration LoRA sets the recommended sampling
+                  steps.</span
+                ><button
+                  id="suggest-steps"
+                  class="btn small ghost"
+                  type="button"
+                >
+                  Use suggested steps
+                </button>
+              </div>
+              <hr class="divider" />
+              <div class="between">
+                <h3>
+                  Style & character LoRAs
+                  <span class="tag" id="custom-count">0</span>
+                </h3>
+                <button class="btn small" type="button" id="add-lora" disabled>
+                  ＋ Add LoRA
+                </button>
+              </div>
+              <p class="hint">
+                Stack compatible H3 LoRAs for character or style, each with its
+                own weight. These are separate from Turbo acceleration.
+              </p>
+              <div id="custom-lora-notice" class="hint warn"></div>
+              <div class="lora-list" id="lora-list"></div>
+              <p class="lora-empty" id="lora-empty">
+                No style or character LoRAs added.
+              </p>
+              <p class="hint">
+                Use a Hugging Face repo ID or a .safetensors file URL. Files
+                download on first use.
+              </p>
+            </section>
+            <details class="panel" open>
+              <summary>Shot settings</summary>
+              <div class="settings-body">
+                <div class="settings-grid">
+                  <div class="wide">
+                    <label class="label" for="canvas">Canvas</label
+                    ><select id="canvas" disabled>
+                      <option>Loading canvases…</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="slider-label" for="duration"
+                      ><span>Target duration</span
+                      ><output id="duration-out">5 s</output></label
+                    ><input
+                      type="range"
+                      id="duration"
+                      min="2"
+                      max="14"
+                      step="1"
+                      value="5"
+                    />
+                    <p class="hint">
+                      Frame alignment may slightly change the final duration.
+                    </p>
+                  </div>
+                  <div>
+                    <label class="slider-label" for="steps"
+                      ><span>Sampling steps</span
+                      ><output id="steps-out">6</output></label
+                    ><input
+                      type="range"
+                      id="steps"
+                      min="2"
+                      max="40"
+                      step="1"
+                      value="6"
+                    />
+                    <p class="hint">More steps usually take longer.</p>
+                  </div>
+                  <div class="wide">
+                    <label class="label" for="seed">Seed</label>
+                    <div class="seed-row">
+                      <input
+                        type="number"
+                        id="seed"
+                        value="42"
+                        min="0"
+                        max="2147483647"
+                        step="1"
+                      /><button id="random-seed" class="btn" type="button">
+                        Randomize
+                      </button>
+                    </div>
+                    <label class="check" style="margin-top: 9px"
+                      ><input type="checkbox" id="auto-seed" />Use a new seed
+                      for each generation</label
+                    >
+                  </div>
+                </div>
+              </div>
+            </details>
+          </fieldset>
+          <div class="run-deck">
+            <div class="actions">
+              <button class="btn primary" id="run" type="button" disabled>
+                Generate video + audio
+                <span aria-hidden="true">↗</span></button
+              ><button class="btn danger" id="cancel" type="button" hidden>
+                Cancel
+              </button>
+            </div>
+            <p id="run-hint" aria-live="polite">Waiting for the service…</p>
+          </div>
+        </div>
+        <section class="stage" id="stage" aria-label="Generation result">
+          <div class="between stage-heading">
+            <h3>Preview</h3>
+            <span class="tag" id="output-badge">NO OUTPUT YET</span>
+          </div>
+          <div class="monitor" id="monitor">
+            <video id="video" controls playsinline hidden></video>
+            <div class="placeholder" id="placeholder">
+              <div class="orb" aria-hidden="true">▷</div>
+              <h3>Your next scene starts here</h3>
+              <p>
+                Start with a scene, a visual, or a sound. Your finished video
+                and synchronized soundtrack will appear here.
+              </p>
+              <div class="mini-tags">
+                <span class="tag">Synchronized audio</span
+                ><span class="tag">Mixed references</span
+                ><span class="tag">Custom LoRA</span>
+              </div>
+            </div>
+          </div>
+          <div class="transport" aria-live="polite" aria-atomic="false">
+            <div class="between">
+              <span id="job-state">Ready to create</span
+              ><span id="elapsed"></span>
+            </div>
+            <div
+              id="bar-track"
+              role="progressbar"
+              aria-label="Generation progress"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              aria-valuenow="0"
+            >
+              <div id="bar"></div>
+            </div>
+            <p id="report">
+              Queue status, progress, and the final parameters will appear here.
+            </p>
+            <div class="output-actions" id="output-actions" hidden>
+              <a class="btn small" id="download" download="minimax-h3.mp4"
+                >↓ Download video</a
+              ><button class="btn small" id="reuse" type="button">
+                Reuse settings</button
+              ><button
+                class="btn small ghost"
+                id="download-params"
+                type="button"
+              >
+                Save parameters
+              </button>
+            </div>
+          </div>
+          <div id="refined-bar" hidden>
+            <div class="between">
+              <h3>Enhanced prompt</h3>
+              <button class="btn small ghost" id="use-refined" type="button">
+                Use this prompt
+              </button>
+            </div>
+            <p id="refined"></p>
+          </div>
+          <p class="stage-note">
+            Prompts and media are processed by the configured conditioner. Media
+            selections stay in this page; other settings are saved in this
+            browser. Generation time depends on canvas, duration, steps, and GPU
+            quota.
+          </p>
+        </section>
+      </div>
+    </main>
+    <input type="file" id="file-first" accept="image/*" hidden /><input
+      type="file"
+      id="file-last"
+      accept="image/*"
+      hidden
+    /><input type="file" id="file-reference" accept="image/*" multiple hidden />
+    <div id="toast" role="status" hidden></div>
+    <script type="module">
+      // Keep the Gradio client: it forwards HF iframe authentication for the caller's ZeroGPU quota.
+      // Dynamic import keeps configuration errors and retry controls usable if the CDN is unavailable.
+      const $ = (id) => document.getElementById(id);
+      const STORAGE_KEY = "h3-studio-settings-v2";
+      const MEDIA = {
+        images: {
+          name: "Images",
+          singular: "image",
+          accept: "image/*",
+          tag: "Picture",
+        },
+        videos: {
+          name: "Videos",
+          singular: "video",
+          accept: "video/*",
+          tag: "Video",
+        },
+        audios: {
+          name: "Audio",
+          singular: "audio",
+          accept: "audio/*",
+          tag: "Audio",
+        },
+      };
+      const state = {
+        cfg: null,
+        ready: false,
+        busy: false,
+        mode: "basic",
+        modePreferences: {},
+        mediaType: "images",
+        first: null,
+        last: null,
+        images: [],
+        videos: [],
+        audios: [],
+        loras: [],
+        client: null,
+        connecting: null,
+        library: null,
+        submission: null,
+        cancelRequested: false,
+        lastSettings: null,
+        lastMetadata: null,
+        timer: null,
+        statusTimer: null,
+        toastTimer: null,
+        configLoading: null,
+        settingsRestored: false,
+      };
+      const errorText = (e) => e?.message || String(e);
+      const make = (tag, cls, text) => {
+        const el = document.createElement(tag);
+        if (cls) el.className = cls;
+        if (text !== undefined) el.textContent = text;
+        return el;
+      };
+      const clamp = (value, min, max) =>
+        Math.min(max, Math.max(min, Number(value)));
+      function notice(message, kind = "error", retry = false) {
+        $("notice").hidden = !message;
+        $("notice-text").textContent = message;
+        $("notice").classList.toggle("error", kind === "error");
+        $("retry").hidden = !retry;
+        if (message && state.settingsRestored)
+          $("notice").scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+      function toast(message) {
+        clearTimeout(state.toastTimer);
+        $("toast").textContent = message;
+        $("toast").hidden = false;
+        state.toastTimer = setTimeout(() => ($("toast").hidden = true), 3800);
+      }
+      function setJob(label, cls = "") {
+        $("job-state").textContent = label;
+        $("job-state").className = cls;
+      }
+      function setBar(percent) {
+        const indeterminate = percent === null;
+        $("bar").classList.toggle("indeterminate", indeterminate);
+        if (indeterminate) $("bar-track").removeAttribute("aria-valuenow");
+        else {
+          const pct = clamp(percent, 0, 100);
+          $("bar").style.width = pct + "%";
+          $("bar-track").setAttribute("aria-valuenow", String(Math.round(pct)));
+        }
+      }
+      function referenceCapability() {
+        const cap = state.cfg?.capabilities?.reference;
+        return typeof cap === "boolean"
+          ? { enabled: cap }
+          : cap || {
+              enabled: false,
+              reason:
+                "This deployment has not configured a reference conditioner.",
+            };
+      }
+      function customCapability() {
+        const cap = state.cfg?.capabilities?.custom_loras;
+        return typeof cap === "boolean"
+          ? { enabled: cap }
+          : cap || {
+              enabled: false,
+              reason: "Custom LoRAs are not enabled on this deployment.",
+            };
+      }
+      function loraLimits() {
+        return {
+          max_count: 4,
+          min_strength: -2,
+          max_strength: 2,
+          ...state.cfg?.custom_lora_limits,
+        };
+      }
+      function modeSettings() {
+        return state.cfg?.mode_settings?.[state.mode] || state.cfg || {};
+      }
+      function loraSpecs() {
+        const choices = modeSettings().loras || state.cfg?.loras || {};
+        return Array.isArray(choices)
+          ? Object.fromEntries(
+              choices
+                .filter((key) => state.cfg?.loras?.[key])
+                .map((key) => [key, state.cfg.loras[key]]),
+            )
+          : choices;
+      }
+      function referenceLimit(type) {
+        return (
+          referenceCapability()["max_" + type] ??
+          state.cfg?.reference_limits?.["max_" + type] ??
+          8
+        );
+      }
+      function refreshRunState() {
+        $("run").disabled =
+          state.busy || !state.cfg || !state.ready || !state.client;
+        $("editor").disabled = state.busy;
+        $("reuse").disabled = state.busy;
+        $("use-refined").disabled = state.busy;
+        $("cancel").hidden = !state.busy;
+        $("cancel").disabled = state.cancelRequested;
+        $("run").firstChild.textContent = state.busy
+          ? "Generating… "
+          : "Generate video + audio ";
+        if (state.busy && !$("video").hidden)
+          $("output-badge").textContent = "PREVIOUS OUTPUT";
+        $("run-hint").textContent = state.busy
+          ? state.cancelRequested
+            ? "Stopped waiting for this request. A running GPU task may continue until it finishes."
+            : "Settings are locked while running. Cancel to make changes."
+          : !state.cfg
+            ? "Loading studio configuration…"
+            : !state.ready
+              ? "The model is loading. You can prepare your settings now."
+              : !state.client
+                ? "Connecting to the generation service…"
+                : "Ready · Ctrl / ⌘ + Enter to generate";
+      }
+      function settings() {
+        return {
+          prompt: $("prompt").value,
+          mode: state.mode,
+          canvas: $("canvas").value,
+          duration: Number($("duration").value),
+          steps: Number($("steps").value),
+          seed: Number($("seed").value),
+          upsample: $("upsample").checked,
+          autoSeed: $("auto-seed").checked,
+          lora: $("lora").value,
+          custom_loras: state.loras.map(
+            ({ source, filename, revision, strength, enabled }) => ({
+              source,
+              filename: filename || "",
+              revision: revision || "",
+              strength,
+              enabled,
+            }),
+          ),
+        };
+      }
+      function persist() {
+        if (!state.settingsRestored) return;
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(settings()));
+        } catch {}
+      }
+      function applySettings(saved) {
+        if (!saved || typeof saved !== "object") return;
+        setMode(
+          saved.mode === "reference" && referenceCapability().enabled
+            ? "reference"
+            : "basic",
+          false,
+        );
+        for (const key of ["prompt", "seed"])
+          if (saved[key] !== undefined) $(key).value = saved[key];
+        for (const key of ["canvas", "lora"])
+          if ([...$(key).options].some((o) => o.value === saved[key]))
+            $(key).value = saved[key];
+        for (const key of ["duration", "steps"])
+          if (Number.isFinite(saved[key]))
+            $(key).value = clamp(
+              saved[key],
+              Number($(key).min),
+              Number($(key).max),
+            );
+        $("upsample").checked = Boolean(saved.upsample);
+        $("auto-seed").checked = Boolean(saved.autoSeed);
+        state.loras = (
+          Array.isArray(saved.custom_loras) ? saved.custom_loras : []
+        )
+          .slice(0, loraLimits().max_count)
+          .filter((x) => x && typeof x.source === "string")
+          .map((x) => ({
+            id: crypto.randomUUID(),
+            source: x.source,
+            filename: typeof x.filename === "string" ? x.filename : "",
+            revision: typeof x.revision === "string" ? x.revision : "",
+            strength: Number.isFinite(Number(x.strength ?? x.weight))
+              ? Number(x.strength ?? x.weight)
+              : 1,
+            enabled: x.enabled !== false,
+            resolved: null,
+          }));
+        renderLoras();
+        updateSliders();
+        updateLoraHint();
+      }
+      function updateSliders() {
+        $("duration-out").textContent = $("duration").value + " s";
+        $("steps-out").textContent = $("steps").value;
+      }
+      function updateLoraHint() {
+        const spec = loraSpecs()[$("lora").value];
+        $("lora-hint").textContent = spec?.steps
+          ? `Suggested: ${spec.steps} steps · Current: ${$("steps").value}`
+          : "Your acceleration LoRA sets the recommended sampling steps.";
+        if (state.mode === "reference" && $("lora").value !== "off")
+          $("lora-hint").textContent +=
+            " · Turbo quality with references is unverified";
+        $("suggest-steps").disabled = !spec?.steps;
+      }
+      function suggestSteps() {
+        const steps = loraSpecs()[$("lora").value]?.steps;
+        if (steps) $("steps").value = steps;
+        updateSliders();
+        updateLoraHint();
+        persist();
+      }
+      function fillSelect(id, entries, preferred) {
+        const select = $(id);
+        select.replaceChildren();
+        for (const [value, label] of entries) {
+          const option = make("option", "", label);
+          option.value = value;
+          select.append(option);
+        }
+        if (entries.some(([v]) => v === preferred)) select.value = preferred;
+        select.disabled = false;
+      }
+      async function fetchJSON(path) {
+        const response = await fetch(path, {
+          cache: "no-store",
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!response.ok)
+          throw new Error(`${path} returned HTTP ${response.status}`);
+        return response.json();
+      }
+      async function loadConfig() {
+        if (state.configLoading) return state.configLoading;
+        state.configLoading = (async () => {
+          try {
+            const cfg = await fetchJSON("/studio-config");
+            if (
+              !Array.isArray(cfg.canvases) ||
+              !cfg.canvases.length ||
+              !cfg.loras
+            )
+              throw new Error("Incomplete studio configuration");
+            const current = state.cfg ? settings() : null;
+            state.cfg = cfg;
+            fillSelect(
+              "canvas",
+              cfg.canvases.map((v) => [v, v]),
+              current?.canvas || cfg.default_canvas,
+            );
+            fillSelect(
+              "lora",
+              Object.entries(cfg.loras).map(([v, s]) => [v, s.label]),
+              current?.lora || cfg.default_lora,
+            );
+            $("duration").min = cfg.min_duration ?? 2;
+            $("duration").max = cfg.max_duration ?? 14;
+            $("steps").min = cfg.min_steps ?? 2;
+            $("steps").max = cfg.max_steps ?? 40;
+            const ref = referenceCapability(),
+              custom = customCapability();
+            $("mode-reference").disabled = !ref.enabled;
+            $("mode-reference").title = ref.enabled
+              ? "Combine image, video, and audio references"
+              : ref.reason || "Mixed references are currently unavailable";
+            $("reference-unavailable").textContent = ref.enabled
+              ? ""
+              : ref.reason ||
+                "Mixed references are not enabled on this deployment.";
+            $("reference-unavailable").hidden = !!ref.enabled;
+            $("custom-lora-notice").textContent = custom.enabled
+              ? `Stack up to ${loraLimits().max_count} custom LoRAs.`
+              : custom.reason ||
+                "Custom LoRAs are not enabled on this deployment.";
+            if (!state.settingsRestored) {
+              let saved = null;
+              try {
+                saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
+              } catch {}
+              if (saved) applySettings(saved);
+              else setMode(state.mode, false);
+              state.settingsRestored = true;
+            } else if (current) applySettings(current);
+            renderLoras();
+            renderMedia();
+            refreshRunState();
+            return true;
+          } catch (e) {
+            notice(
+              "Could not load studio configuration: " + errorText(e),
+              "error",
+              true,
+            );
+            refreshRunState();
+            return false;
+          } finally {
+            state.configLoading = null;
+          }
+        })();
+        return state.configLoading;
+      }
+      async function connectClient() {
+        if (state.client) return state.client;
+        if (state.connecting) return state.connecting;
+        state.connecting = (async () => {
+          try {
+            state.library ??= await import(
+              "https://cdn.jsdelivr.net/npm/@gradio/client/dist/index.min.js"
+            );
+            state.client = await state.library.Client.connect(location.origin, {
+              events: ["data", "status"],
+            });
+            refreshRunState();
+            return state.client;
+          } catch (e) {
+            state.client = null;
+            notice(
+              "Could not connect to the generation service: " + errorText(e),
+              "error",
+              true,
+            );
+            refreshRunState();
+            throw e;
+          } finally {
+            state.connecting = null;
+          }
+        })();
+        return state.connecting;
+      }
+      async function pollStatus() {
+        clearTimeout(state.statusTimer);
+        try {
+          const s = await fetchJSON("/status");
+          const becameReady = !state.ready && s.ready;
+          state.ready = Boolean(s.ready);
+          const status = String(s.status || "").replace(/[*`]/g, "");
+          $("status-text").textContent = state.ready
+            ? "Service ready"
+            : status || "Model loading";
+          $("status-pill").title = status;
+          $("status-pill").classList.toggle("ready", state.ready);
+          $("status-pill").classList.toggle(
+            "error",
+            !state.ready && /failed|error/i.test(status),
+          );
+          if (becameReady && !state.busy) {
+            await loadConfig();
+            if (!state.client) connectClient().catch(() => {});
+          }
+        } catch (e) {
+          state.ready = false;
+          $("status-text").textContent = "Service disconnected";
+          $("status-pill").classList.remove("ready");
+          $("status-pill").classList.add("error");
+          $("status-pill").title = errorText(e);
+        } finally {
+          refreshRunState();
+          state.statusTimer = setTimeout(
+            pollStatus,
+            state.ready ? 12000 : 5000,
+          );
+        }
+      }
+      $("retry").addEventListener("click", async () => {
+        $("retry").disabled = true;
+        notice("");
+        await Promise.allSettled([loadConfig(), connectClient(), pollStatus()]);
+        $("retry").disabled = false;
+      });
+
+      function setMode(mode, remember = true) {
+        if (mode === "reference" && !referenceCapability().enabled) return;
+        if (remember && state.cfg)
+          state.modePreferences[state.mode] = {
+            lora: $("lora").value,
+            steps: Number($("steps").value),
+            duration: Number($("duration").value),
+          };
+        state.mode = mode;
+        for (const value of ["basic", "reference"])
+          $("mode-" + value).setAttribute(
+            "aria-pressed",
+            String(value === mode),
+          );
+        $("basic-panel").hidden = mode !== "basic";
+        $("reference-panel").hidden = mode !== "reference";
+        $("mode-hint").textContent =
+          mode === "basic"
+            ? "Start from text alone, or use a first and last frame to guide the shot."
+            : "Combine images, videos, and audio to guide generation. First and last frames are not used in this mode.";
+        $("reference-experimental").hidden =
+          !referenceCapability().experimental;
+        if (state.cfg) {
+          const config = modeSettings(),
+            previous = remember ? state.modePreferences[mode] : null;
+          const specs = loraSpecs();
+          fillSelect(
+            "lora",
+            Object.entries(specs).map(([value, spec]) => [value, spec.label]),
+            previous?.lora || config.default_lora || state.cfg.default_lora,
+          );
+          $("duration").min =
+            config.min_duration ?? state.cfg.min_duration ?? 2;
+          $("duration").max =
+            config.max_duration ?? state.cfg.max_duration ?? 14;
+          $("duration").value = clamp(
+            previous?.duration ?? $("duration").value,
+            Number($("duration").min),
+            Number($("duration").max),
+          );
+          $("steps").value =
+            previous?.steps ??
+            config.default_steps ??
+            specs[$("lora").value]?.steps ??
+            6;
+          updateSliders();
+          updateLoraHint();
+        }
+        if (remember) persist();
+      }
+      $("mode-basic").onclick = () => setMode("basic");
+      $("mode-reference").onclick = () => setMode("reference");
+      function validMedia(file, type) {
+        const spec = MEDIA[type],
+          ext = file.name.toLowerCase().split(".").pop();
+        const extensions = {
+          images: ["png", "jpg", "jpeg", "webp", "bmp"],
+          videos: ["mp4", "mov", "webm", "mkv", "avi"],
+          audios: ["wav", "mp3", "flac", "m4a", "ogg", "aac"],
+        };
+        if (
+          !(
+            file.type.startsWith(spec.singular + "/") ||
+            (!file.type && extensions[type].includes(ext))
+          )
+        )
+          throw new Error(
+            `“${file.name}” is not a supported ${spec.name.toLowerCase()} file.`,
+          );
+        const max =
+          referenceCapability().max_file_mb ??
+          state.cfg?.reference_limits?.max_file_mb ??
+          100;
+        if (file.size > max * 1024 * 1024)
+          throw new Error(`“${file.name}” exceeds the ${max} MB file limit.`);
+        if (!file.size) throw new Error(`“${file.name}” is empty.`);
+      }
+      function releaseMedia(item) {
+        if (item?.url) URL.revokeObjectURL(item.url);
+      }
+      function renderFrame(key) {
+        const dz = $("dz-" + key),
+          item = state[key];
+        dz.querySelector("img")?.remove();
+        dz.querySelector(".filename")?.remove();
+        for (const el of dz.querySelectorAll(":scope > span"))
+          el.hidden = !!item;
+        dz.classList.toggle("filled", !!item);
+        dz.querySelector(".remove").hidden = !item;
+        if (item) {
+          const img = make("img");
+          img.alt =
+            key === "first" ? "First frame preview" : "Last frame preview";
+          img.src = item.url;
+          dz.prepend(img);
+          const name = make("div", "filename", item.file.name);
+          name.title = item.file.name;
+          dz.append(name);
+        }
+      }
+      function wireDropzone(dz, onFiles) {
+        dz.addEventListener("dragover", (e) => {
+          e.preventDefault();
+          if (!state.busy) dz.classList.add("drag");
+        });
+        dz.addEventListener("dragleave", () => dz.classList.remove("drag"));
+        dz.addEventListener("drop", (e) => {
+          e.preventDefault();
+          dz.classList.remove("drag");
+          if (!state.busy) onFiles([...e.dataTransfer.files]);
+        });
+      }
+      for (const key of ["first", "last"]) {
+        const dz = $("dz-" + key),
+          input = $("file-" + key);
+        const set = (files) => {
+          if (!files[0]) return;
+          try {
+            validMedia(files[0], "images");
+            releaseMedia(state[key]);
+            state[key] = { file: files[0], url: URL.createObjectURL(files[0]) };
+            renderFrame(key);
+            if (files.length > 1)
+              toast("Each keyframe slot uses only the first selected image.");
+          } catch (e) {
+            notice(errorText(e));
+          } finally {
+            input.value = "";
+          }
+        };
+        dz.querySelector(".upload").onclick = () => input.click();
+        dz.querySelector(".remove").onclick = () => {
+          releaseMedia(state[key]);
+          state[key] = null;
+          input.value = "";
+          renderFrame(key);
+        };
+        input.onchange = () => set([...input.files]);
+        wireDropzone(dz, set);
+      }
+      function referenceTag(type, index) {
+        return `<${MEDIA[type].tag} ${index + 1}>`;
+      }
+      function insertToken(token) {
+        const input = $("prompt"),
+          start = input.selectionStart ?? input.value.length,
+          end = input.selectionEnd ?? start;
+        input.setRangeText(token + " ", start, end, "end");
+        input.focus();
+        persist();
+        toast("Inserted " + token);
+      }
+      function renderMedia() {
+        const type = state.mediaType,
+          spec = MEDIA[type];
+        for (const t of Object.keys(MEDIA)) {
+          $("count-" + t).textContent = state[t].length;
+          $("tab-" + t).setAttribute("aria-selected", String(t === type));
+          $("tab-" + t).tabIndex = t === type ? 0 : -1;
+        }
+        $("media-panel").setAttribute("aria-labelledby", "tab-" + type);
+        $("reference-upload-label").textContent =
+          `Add reference ${spec.name.toLowerCase()}`;
+        $("reference-limit").textContent =
+          `${state[type].length} / ${referenceLimit(type)} files · Drop or click to choose`;
+        $("upload-reference").setAttribute(
+          "aria-label",
+          `Choose reference ${spec.name.toLowerCase()}, multiple files allowed`,
+        );
+        $("file-reference").accept = spec.accept;
+        const list = $("media-list");
+        list.replaceChildren();
+        state[type].forEach((item, index) => {
+          const card = make("div", "media-card");
+          if (type === "audios") card.append(make("div", "audio-mark", "♫"));
+          const preview = make(type === "images" ? "img" : spec.singular);
+          preview.src = item.url;
+          if (type === "images") preview.alt = `Reference image ${index + 1}`;
+          else {
+            preview.controls = true;
+            preview.preload = "metadata";
+            if (type === "videos") preview.playsInline = true;
+          }
+          card.append(preview);
+          const meta = make("div", "media-meta"),
+            row = make("div", "between"),
+            token = make(
+              "button",
+              "btn small ghost",
+              referenceTag(type, index),
+            );
+          token.type = "button";
+          token.title = "Insert into prompt";
+          token.onclick = () => insertToken(referenceTag(type, index));
+          const remove = make("button", "btn small danger", "×");
+          remove.type = "button";
+          remove.setAttribute("aria-label", `Remove ${item.file.name}`);
+          remove.onclick = () => {
+            state[type].splice(index, 1);
+            releaseMedia(item);
+            renderMedia();
+            toast("Media removed. Check the reference tags in your prompt.");
+          };
+          row.append(token, remove);
+          const name = make("div", "media-name", item.file.name);
+          name.title = item.file.name;
+          meta.append(row, name);
+          card.append(meta);
+          list.append(card);
+        });
+      }
+      function addReferences(files) {
+        const type = state.mediaType,
+          errors = [];
+        for (const file of files) {
+          try {
+            validMedia(file, type);
+            if (
+              state[type].some(
+                (x) =>
+                  x.file.name === file.name &&
+                  x.file.size === file.size &&
+                  x.file.lastModified === file.lastModified,
+              )
+            )
+              continue;
+            if (state[type].length >= referenceLimit(type))
+              throw new Error(
+                `Add up to ${referenceLimit(type)} ${MEDIA[type].name.toLowerCase()}.`,
+              );
+            if (
+              Object.keys(MEDIA).reduce(
+                (sum, key) => sum + state[key].length,
+                0,
+              ) >= (referenceCapability().max_total ?? 12)
+            )
+              throw new Error(
+                `Add up to ${referenceCapability().max_total ?? 12} reference files in total.`,
+              );
+            state[type].push({ file, url: URL.createObjectURL(file) });
+          } catch (e) {
+            errors.push(errorText(e));
+          }
+        }
+        renderMedia();
+        $("file-reference").value = "";
+        if (errors.length) notice([...new Set(errors)].join(" "));
+      }
+      for (const type of Object.keys(MEDIA)) {
+        $("tab-" + type).onclick = () => {
+          state.mediaType = type;
+          renderMedia();
+        };
+        $("tab-" + type).onkeydown = (e) => {
+          if (["ArrowLeft", "ArrowRight"].includes(e.key)) {
+            e.preventDefault();
+            const types = Object.keys(MEDIA),
+              next =
+                types[
+                  (types.indexOf(type) + (e.key === "ArrowRight" ? 1 : 2)) % 3
+                ];
+            state.mediaType = next;
+            renderMedia();
+            $("tab-" + next).focus();
+          }
+        };
+      }
+      $("upload-reference").onclick = () => $("file-reference").click();
+      $("file-reference").onchange = () =>
+        addReferences([...$("file-reference").files]);
+      wireDropzone($("dz-reference"), addReferences);
+
+      function normalizeLoraSource(raw) {
+        const value = raw.trim();
+        if (!value)
+          throw new Error("Enter a Hugging Face repo ID or file URL.");
+        if (value.includes("://")) {
+          const url = new URL(value);
+          if (
+            url.protocol !== "https:" ||
+            url.hostname !== "huggingface.co" ||
+            url.username ||
+            url.password ||
+            url.search ||
+            url.hash
+          )
+            throw new Error(
+              "Use an HTTPS huggingface.co URL without tokens or query parameters.",
+            );
+          return url.href.replace(/\/$/, "");
+        }
+        if (!/^[\w.-]+\/[\w.-]+(?:\/.+\.safetensors)?$/.test(value))
+          throw new Error("Use author/repo, or paste a .safetensors file URL.");
+        return value;
+      }
+      function validateLoras(rows, limits = loraLimits()) {
+        const active = rows.filter((row) => row.enabled);
+        if (active.length > limits.max_count)
+          throw new Error(`Enable up to ${limits.max_count} custom LoRAs.`);
+        const seen = new Set();
+        return active.map((row) => {
+          const source = normalizeLoraSource(row.source),
+            strength = Number(row.strength);
+          if (
+            row.strength === "" ||
+            !Number.isFinite(strength) ||
+            strength < limits.min_strength ||
+            strength > limits.max_strength
+          )
+            throw new Error(
+              `LoRA strength must be between ${limits.min_strength} and ${limits.max_strength}.`,
+            );
+          const filename = (row.filename || "").trim(),
+            revision = (row.revision || "").trim();
+          if (row.resolved?.files?.length > 1 && !filename)
+            throw new Error(
+              "This LoRA repo contains multiple files. Select a .safetensors file first.",
+            );
+          const identity = [source, revision, filename].join("\n");
+          if (seen.has(identity))
+            throw new Error(
+              "Duplicate enabled LoRA. Combine the strengths or disable the duplicate.",
+            );
+          seen.add(identity);
+          return { source, filename, revision, strength, enabled: true };
+        });
+      }
+      function renderLoras() {
+        const list = $("lora-list"),
+          limits = loraLimits(),
+          enabled = customCapability().enabled;
+        list.replaceChildren();
+        $("lora-empty").hidden = state.loras.length > 0;
+        $("custom-count").textContent = state.loras.filter(
+          (row) => row.enabled,
+        ).length;
+        $("add-lora").disabled =
+          !enabled || state.loras.length >= limits.max_count;
+        for (const row of state.loras) {
+          const card = make(
+              "div",
+              "lora-card" + (row.enabled ? "" : " disabled-row"),
+            ),
+            head = make("div", "between"),
+            label = make("label", "check"),
+            check = make("input");
+          check.type = "checkbox";
+          check.checked = row.enabled;
+          check.disabled = !enabled;
+          const title = make(
+            "span",
+            "lora-name",
+            row.resolved?.repo_id || "Custom LoRA",
+          );
+          label.append(check, title);
+          check.onchange = () => {
+            row.enabled = check.checked;
+            renderLoras();
+            persist();
+          };
+          const remove = make("button", "btn small ghost danger", "Remove");
+          remove.type = "button";
+          remove.onclick = () => {
+            state.loras = state.loras.filter((item) => item.id !== row.id);
+            renderLoras();
+            persist();
+          };
+          head.append(label, remove);
+          const source = make("input", "source");
+          source.type = "text";
+          source.value = row.source;
+          source.placeholder =
+            "author/repo or https://huggingface.co/…safetensors";
+          source.setAttribute("aria-label", "LoRA repo or file URL");
+          source.autocomplete = "off";
+          source.spellcheck = false;
+          const fileLabel = make("label", "label", "Weight file"),
+            fileSelect = make("select");
+          fileLabel.style.marginTop = "9px";
+          fileSelect.setAttribute("aria-label", "Choose LoRA weight file");
+          const renderFiles = () => {
+            const files = row.resolved?.files || [];
+            fileSelect.replaceChildren();
+            fileLabel.hidden = fileSelect.hidden =
+              !files.length && !row.filename;
+            if (files.length > 1 && !row.filename) {
+              const option = make("option", "", "Choose a .safetensors file");
+              option.value = "";
+              fileSelect.append(option);
+            }
+            for (const name of files.length
+              ? files
+              : [row.filename].filter(Boolean)) {
+              const option = make("option", "", name);
+              option.value = name;
+              fileSelect.append(option);
+            }
+            if (row.filename) fileSelect.value = row.filename;
+          };
+          fileSelect.onchange = () => {
+            row.filename = fileSelect.value;
+            status.textContent = row.filename
+              ? "Selected · " + row.filename
+              : "Choose a weight file";
+            persist();
+          };
+          renderFiles();
+          const bottom = make("div", "lora-bottom"),
+            status = make(
+              "p",
+              "hint",
+              row.resolved
+                ? row.filename
+                  ? "Resolved · " + row.filename
+                  : "Choose a weight file"
+                : row.filename
+                  ? "Saved file · " + row.filename
+                  : "Use a file URL directly, or inspect a repo to choose a file.",
+            );
+          source.oninput = () => {
+            row.source = source.value;
+            row.resolved = null;
+            row.filename = "";
+            row.revision = "";
+            title.textContent = "Custom LoRA";
+            status.textContent = "Source changed. Ready to inspect.";
+            status.classList.remove("warn");
+            renderFiles();
+            persist();
+          };
+          const weightLabel = make("label", "", "Strength"),
+            weight = make("input");
+          weight.type = "number";
+          weight.min = limits.min_strength;
+          weight.max = limits.max_strength;
+          weight.step = "0.05";
+          weight.value = row.strength;
+          weight.setAttribute("aria-label", "Custom LoRA strength");
+          weight.oninput = () => {
+            row.strength = weight.value;
+            persist();
+          };
+          weightLabel.append(weight);
+          const resolve = make("button", "btn small", "Inspect source");
+          resolve.type = "button";
+          resolve.disabled = !enabled;
+          resolve.onclick = async () => {
+            try {
+              const submittedSource = normalizeLoraSource(row.source),
+                originalSource = row.source;
+              resolve.disabled = true;
+              status.textContent = "Reading repository…";
+              status.classList.remove("warn");
+              const client = await connectClient();
+              const result = await client.predict("/inspect_lora", {
+                source: submittedSource,
+                filename: row.filename || "",
+                revision: row.revision || "",
+              });
+              let resolved = result.data;
+              if (Array.isArray(resolved) && resolved.length === 1)
+                resolved = resolved[0];
+              if (typeof resolved === "string") resolved = JSON.parse(resolved);
+              if (!resolved || resolved.error)
+                throw new Error(
+                  resolved?.error || "Could not identify a LoRA file",
+                );
+              if (row.source !== originalSource) {
+                status.textContent = "Source changed. Please inspect it again.";
+                return;
+              }
+              row.resolved = resolved;
+              row.source = resolved.repo_id || submittedSource;
+              row.filename =
+                resolved.filename ||
+                (resolved.files?.length === 1 ? resolved.files[0] : "");
+              row.revision = resolved.revision || "";
+              source.value = row.source;
+              title.textContent = resolved.repo_id || "Custom LoRA";
+              status.textContent = row.filename
+                ? "Resolved · " + row.filename
+                : "Multiple files found. Choose one above.";
+              renderFiles();
+              persist();
+            } catch (e) {
+              status.textContent = errorText(e);
+              status.classList.add("warn");
+            } finally {
+              resolve.disabled = !customCapability().enabled;
+            }
+          };
+          bottom.append(status, weightLabel, resolve);
+          card.append(head, source, fileLabel, fileSelect, bottom);
+          list.append(card);
+        }
+      }
+      $("add-lora").onclick = () => {
+        if (state.loras.length >= loraLimits().max_count) return;
+        state.loras.push({
+          id: crypto.randomUUID(),
+          source: "",
+          filename: "",
+          revision: "",
+          strength: 1,
+          enabled: true,
+          resolved: null,
+        });
+        renderLoras();
+        $("lora-list").lastElementChild?.querySelector(".source")?.focus();
+        persist();
+      };
+
+      for (const id of ["duration", "steps"]) {
+        $(id).oninput = () => {
+          updateSliders();
+          updateLoraHint();
+          persist();
+        };
+      }
+      for (const id of ["prompt", "seed", "canvas", "upsample", "auto-seed"])
+        $(id).addEventListener("input", persist);
+      $("lora").onchange = suggestSteps;
+      $("suggest-steps").onclick = suggestSteps;
+      function newSeed() {
+        const data = new Uint32Array(1);
+        crypto.getRandomValues(data);
+        return data[0] & 0x7fffffff;
+      }
+      $("random-seed").onclick = () => {
+        $("seed").value = newSeed();
+        persist();
+      };
+      const EXAMPLES = [
+        [
+          "Snowy forest",
+          "A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot",
+        ],
+        [
+          "Night market",
+          "A busy night market, neon signs reflecting in puddles, sizzling street food",
+        ],
+        [
+          "Solo cello",
+          "A cellist playing a slow melody in an empty concert hall",
+        ],
+        [
+          "Coastal sunset",
+          "Waves crashing against basalt cliffs at golden hour, gulls crying overhead",
+        ],
+      ];
+      for (const [label, prompt] of EXAMPLES) {
+        const button = make("button", "btn small ghost", label);
+        button.type = "button";
+        button.title = prompt;
+        button.onclick = () => {
+          $("prompt").value = prompt;
+          persist();
+        };
+        $("examples").append(button);
+      }
+      function generationInputs() {
+        const saved = settings(),
+          prompt = saved.prompt.trim();
+        if (!prompt)
+          throw new Error("Describe the scene you want to generate.");
+        if (
+          !Number.isSafeInteger(saved.seed) ||
+          saved.seed < 0 ||
+          saved.seed > 2147483647
+        )
+          throw new Error("Seed must be an integer from 0 to 2147483647.");
+        if (
+          !Number.isInteger(saved.steps) ||
+          saved.steps < Number($("steps").min) ||
+          saved.steps > Number($("steps").max)
+        )
+          throw new Error("Sampling steps are outside the supported range.");
+        if (
+          !Number.isFinite(saved.duration) ||
+          saved.duration < Number($("duration").min) ||
+          saved.duration > Number($("duration").max)
+        )
+          throw new Error("Duration is outside the supported range.");
+        if (!state.cfg.canvases.includes(saved.canvas))
+          throw new Error("Choose a supported canvas.");
+        if (!loraSpecs()[saved.lora])
+          throw new Error("The selected Turbo LoRA is unavailable.");
+        const activeLoras = validateLoras(state.loras);
+        if (activeLoras.length && !customCapability().enabled)
+          throw new Error(
+            customCapability().reason ||
+              "Custom LoRAs are currently unavailable.",
+          );
+        const ref = saved.mode === "reference";
+        if (ref && !referenceCapability().enabled)
+          throw new Error(
+            referenceCapability().reason ||
+              "Mixed references are currently unavailable.",
+          );
+        if (ref && !state.images.length && !state.videos.length)
+          throw new Error(
+            "Mixed references require an image or video; audio-only input is unsupported.",
+          );
+        if (ref) {
+          for (const type of Object.keys(MEDIA))
+            if (state[type].length > referenceLimit(type))
+              throw new Error(
+                `Too many ${MEDIA[type].name.toLowerCase()} for the current limit.`,
+              );
+          if (
+            Object.keys(MEDIA).reduce(
+              (sum, type) => sum + state[type].length,
+              0,
+            ) > (referenceCapability().max_total ?? 12)
+          )
+            throw new Error("Too many reference files in total.");
+        }
+        const handle = state.library.handle_file;
+        const input = {
+          prompt,
+          image_path: !ref && state.first ? handle(state.first.file) : null,
+          last_image_path: !ref && state.last ? handle(state.last.file) : null,
+          canvas: saved.canvas,
+          duration: saved.duration,
+          steps: saved.steps,
+          seed: saved.seed,
+          upsample: saved.upsample,
+          lora: saved.lora,
+        };
+        if (state.cfg.capabilities) {
+          input.mode = saved.mode;
+          for (const type of Object.keys(MEDIA))
+            input["reference_" + type] = ref
+              ? state[type].map((item) => handle(item.file))
+              : [];
+          input.custom_loras = JSON.stringify(activeLoras);
+        }
+        return { input, saved };
+      }
+      function outputURL(value) {
+        const raw =
+          typeof value === "string"
+            ? `/gradio_api/file=${encodeURIComponent(value)}`
+            : value?.url ||
+              (value?.path &&
+                `/gradio_api/file=${encodeURIComponent(value.path)}`);
+        if (!raw) throw new Error("The service did not return a video file.");
+        const url = new URL(raw, location.origin);
+        if (!["https:", "http:"].includes(url.protocol))
+          throw new Error("The service returned an invalid video URL.");
+        return url.href;
+      }
+      async function generate() {
+        if (state.busy) return;
+        if (!state.cfg || !state.ready || !state.client) {
+          notice(
+            "The service is not ready. Wait for the connection and try again.",
+            "warn",
+            true,
+          );
+          return;
+        }
+        let request;
+        try {
+          if ($("auto-seed").checked) $("seed").value = newSeed();
+          request = generationInputs();
+        } catch (e) {
+          notice(errorText(e));
+          return;
+        }
+        notice("");
+        state.busy = true;
+        state.cancelRequested = false;
+        state.submission = null;
+        refreshRunState();
+        persist();
+        $("refined-bar").hidden = true;
+        $("report").textContent =
+          "Uploading media and submitting your request…";
+        setJob("Submitting");
+        setBar(null);
+        const started = Date.now();
+        state.timer = setInterval(
+          () =>
+            ($("elapsed").textContent =
+              Math.floor((Date.now() - started) / 1000) + " s"),
+          500,
+        );
+        try {
+          const submission = state.client.submit("/generate", request.input);
+          state.submission = submission;
+          if (state.cancelRequested) await submission.cancel();
+          let data = null;
+          for await (const msg of submission) {
+            if (state.cancelRequested) continue;
+            if (msg.type === "status") {
+              if (msg.stage === "pending") {
+                setJob(
+                  msg.position != null
+                    ? `Queued · ${msg.position} ahead`
+                    : "Queued",
+                );
+                $("report").textContent =
+                  msg.eta > 0
+                    ? `Estimated wait: ${Math.ceil(msg.eta)} s. Timing depends on GPU availability.`
+                    : "Your request is queued, waiting for a GPU.";
+                setBar(null);
+              } else if (msg.stage === "generating") {
+                setJob("Generating");
+                $("report").textContent =
+                  "Generating video and synchronized audio. Please wait.";
+                const progress = msg.progress_data?.find((p) =>
+                  Number.isFinite(p.progress),
+                );
+                setBar(progress ? progress.progress * 100 : null);
+              } else if (msg.stage === "error")
+                throw new Error(msg.message || "Generation failed");
+            } else if (msg.type === "data") data = msg.data;
+          }
+          if (state.cancelRequested) {
+            setJob("Cancelled");
+            setBar(0);
+            $("report").textContent =
+              "Stopped waiting for this request. A running GPU task may continue until it finishes.";
+            return;
+          }
+          if (!data) throw new Error("The request ended without a result.");
+          if (data.length === 1 && Array.isArray(data[0])) data = data[0];
+          const [video, report, refined] = data,
+            url = outputURL(video);
+          $("video").src = url;
+          $("video").hidden = false;
+          $("placeholder").hidden = true;
+          $("download").href = url;
+          $("output-actions").hidden = false;
+          $("output-badge").textContent = "LATEST OUTPUT";
+          $("report").textContent = report || "Generation complete";
+          state.lastSettings = request.saved;
+          state.lastMetadata = {
+            ...request.saved,
+            reference_files:
+              request.saved.mode === "reference"
+                ? Object.fromEntries(
+                    Object.keys(MEDIA).map((type) => [
+                      type,
+                      state[type].map((x) => x.file.name),
+                    ]),
+                  )
+                : {
+                    first: state.first?.file.name || null,
+                    last: state.last?.file.name || null,
+                  },
+            report: report || "",
+            refined_prompt: refined || "",
+            generated_at: new Date().toISOString(),
+          };
+          if (refined) {
+            $("refined").textContent = refined;
+            $("refined-bar").hidden = false;
+          }
+          setJob("Generation complete", "done");
+          setBar(100);
+          if (matchMedia("(max-width:780px)").matches)
+            $("stage").scrollIntoView({ behavior: "smooth", block: "start" });
+        } catch (e) {
+          setJob(
+            state.cancelRequested ? "Cancelled" : "Generation failed",
+            state.cancelRequested ? "" : "failed",
+          );
+          setBar(0);
+          $("report").textContent = state.cancelRequested
+            ? "Stopped waiting for this request. A running GPU task may continue until it finishes."
+            : errorText(e);
+          if (!state.cancelRequested) notice(errorText(e));
+        } finally {
+          clearInterval(state.timer);
+          state.busy = false;
+          state.submission = null;
+          state.cancelRequested = false;
+          refreshRunState();
+        }
+      }
+      $("run").onclick = generate;
+      $("cancel").onclick = async () => {
+        if (!state.busy || state.cancelRequested) return;
+        state.cancelRequested = true;
+        refreshRunState();
+        try {
+          if (state.submission) await state.submission.cancel();
+          setJob("Cancelling");
+        } catch (e) {
+          state.cancelRequested = false;
+          refreshRunState();
+          notice("Could not cancel the request: " + errorText(e));
+        }
+      };
+      document.addEventListener("keydown", (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          e.preventDefault();
+          if (!$("run").disabled) generate();
+        }
+      });
+      $("reuse").onclick = () => {
+        if (state.busy) return;
+        if (state.lastSettings) {
+          applySettings(state.lastSettings);
+          persist();
+          toast(
+            "Previous settings restored. Current media selections are unchanged.",
+          );
+          $("prompt").focus();
+        }
+      };
+      $("use-refined").onclick = () => {
+        if (state.busy) return;
+        $("prompt").value = $("refined").textContent;
+        persist();
+        $("prompt").focus();
+        toast("Enhanced prompt applied.");
+      };
+      $("download-params").onclick = () => {
+        if (!state.lastMetadata) return;
+        const url = URL.createObjectURL(
+            new Blob([JSON.stringify(state.lastMetadata, null, 2)], {
+              type: "application/json",
+            }),
+          ),
+          anchor = make("a");
+        anchor.href = url;
+        anchor.download = "minimax-h3-parameters.json";
+        anchor.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      };
+      window.addEventListener("beforeunload", () => {
+        releaseMedia(state.first);
+        releaseMedia(state.last);
+        for (const type of Object.keys(MEDIA))
+          state[type].forEach(releaseMedia);
+        clearTimeout(state.statusTimer);
+      });
+      updateSliders();
+      renderMedia();
+      refreshRunState();
+      await Promise.allSettled([loadConfig(), connectClient(), pollStatus()]);
+    </script>
+  </body>
 </html>
