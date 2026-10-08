@@ -47,16 +47,30 @@ DEFAULT_LORA = os.environ.get("H3_LORA_DEFAULT", "larry_v4")
 _ROWS_PER_CHUNK = 512
 _CUDA_BASE_STAGE_BYTES = 256 * 1024**2
 
+# Direct 2-D projections in the reference H3 tree. These are pure renames in the pinned diffusers converter;
+# unlike fused QKV and SwiGLU below, their LoRA factors need no row permutation.
+REFERENCE_MODULES = {
+    "video_patch_proj": "proj_in",
+    "audio_patch_proj": "audio_proj_in",
+    "condition_proj": "context_embedder",
+    "time_embedder.proj_in": "time_embedder.linear_1",
+    "time_embedder.proj_out": "time_embedder.linear_2",
+    "final_layer.adaln_proj.linear": "norm_out.linear",
+    "final_layer.video_out": "proj_out",
+    "final_layer.audio_out": "audio_proj_out",
+}
+
 
 def _larry_targets(name: str, b: torch.Tensor, inner_dim: int) -> list[tuple[str, torch.Tensor]]:
     """Map one reference-tree base name and its `lora_B` onto diffusers parameter key + row-transformed B."""
+    if name in REFERENCE_MODULES:
+        return [(REFERENCE_MODULES[name] + ".weight", b)]
     if name.startswith("token_refiner.blocks."):
         target = name.replace("token_refiner.blocks.", "token_refiner.refiner_blocks.", 1)
     elif name.startswith("blocks."):
         target = name.replace("blocks.", "transformer_blocks.", 1)
     else:
         target = name
-    target = target.replace("final_layer.adaln_proj.linear", "norm_out.linear")
 
     if target.endswith(".attn.qkv_proj"):
         prefix = target.removesuffix("qkv_proj")

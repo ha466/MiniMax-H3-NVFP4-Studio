@@ -144,6 +144,9 @@ credentials have access; the browser does not request or save a Hugging Face tok
 Supported weights are **two-dimensional H3 reference-layout or diffusers/PEFT `lora_A` / `lora_B` pairs**, with or
 without the PEFT `.default` suffix, and recognized H3 Kohya/Comfy `lora_unet_…lora_down/lora_up` pairs.
 Reference QKV and SwiGLU rows receive the same conversion as the base model.
+Reference and flattened Kohya names also support the video/audio input and output projections, text projection
+and timestep projections. These direct projections are renamed without permuting their LoRA factors;
+the model's FP32 input/output heads retain their original dtype and exact off restoration.
 Alpha scaling comes from per-module alpha tensors, then PEFT `alpha_pattern` / `lora_alpha`, then supported
 safetensors alpha metadata; absent alpha defaults to the actual rank. Target names, shapes and finite values are
 validated against the loaded transformer. Other model architectures, unknown tensors, missing partners, bias or

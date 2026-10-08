@@ -20,6 +20,8 @@ from urllib.parse import unquote, urlparse
 
 import torch
 
+from h3_lora import REFERENCE_MODULES
+
 MAX_ADAPTERS = 4
 MAX_FILE_BYTES = int(os.environ.get("H3_CUSTOM_LORA_MAX_FILE_BYTES", str(2 * 1024**3)))
 MAX_STACK_BYTES = int(os.environ.get("H3_CUSTOM_LORA_MAX_STACK_BYTES", str(4 * 1024**3)))
@@ -45,6 +47,9 @@ _DIFFUSERS_SUFFIXES = {
 _FLAT_BLOCK = re.compile(
     r"^(token_refiner_refiner_blocks|token_refiner_blocks|transformer_blocks|blocks)_(0|[1-9][0-9]*)_(.+)$"
 )
+_FLAT_DIRECT_MODULES = {
+    name.replace(".", "_"): name for name in (*REFERENCE_MODULES, *REFERENCE_MODULES.values())
+}
 
 
 def _safe_path(value: str, label: str) -> str:
@@ -149,9 +154,8 @@ def _normalize_name(name):
                     "token_refiner_refiner_blocks": "token_refiner.refiner_blocks",
                 }
                 return f"{containers[container]}.{index}.{suffixes[suffix]}"
-        final = {"final_layer_adaln_proj_linear": "final_layer.adaln_proj.linear", "norm_out_linear": "norm_out.linear"}
-        if flat in final:
-            return final[flat]
+        if flat in _FLAT_DIRECT_MODULES:
+            return _FLAT_DIRECT_MODULES[flat]
         raise ValueError(f"Unsupported flattened H3 LoRA module `{name}`; its module path cannot be mapped unambiguously")
     return name
 
@@ -215,7 +219,7 @@ def decode_adapter(tensors: dict, metadata: dict, adapter_config: dict, inner_di
             raise ValueError(f"Ambiguous alpha_pattern for `{name}`")
         alpha = alphas.get(name, matches[0] if matches else global_alpha)
         scale = 1.0 if alpha is None else _number(alpha, "LoRA alpha") / rank
-        is_reference = name.startswith(("blocks.", "token_refiner.blocks.", "final_layer."))
+        is_reference = name in REFERENCE_MODULES or name.startswith(("blocks.", "token_refiner.blocks.", "final_layer."))
         if is_reference:
             if name.endswith(".attn.qkv_proj") and b.shape[0] != 3 * inner_dim:
                 raise ValueError(f"Reference QKV LoRA `{name}` must contain exactly three attention projections")

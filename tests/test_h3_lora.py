@@ -350,6 +350,81 @@ def test_ordinary_adapter_captures_new_targets_and_invalidates_aoti(configured, 
     assert model.extra.data_ptr() == pointer
 
 
+def test_fp32_audio_targets_added_after_bf16_turbo_restore_exactly(monkeypatch):
+    pytest.importorskip("diffusers")
+    from diffusers import MiniMaxH3Transformer3DModel
+
+    model = MiniMaxH3Transformer3DModel(
+        num_attention_heads=1, attention_head_dim=8, hidden_size=8, num_layers=1, num_refiner_layers=1,
+        ffn_dim=16, in_channels=3, audio_in_channels=4, patch_size=(1, 1, 1), text_dim=4,
+        freq_dim=4, time_embed_hidden_dim=8, time_embed_dim=4, rope_freq_dim=1,
+    ).to(dtype=torch.bfloat16)
+    # Match the checkpoint's mixed precision without loading any checkpoint or reserving a GPU.
+    for name in ("proj_in", "audio_proj_in", "time_embedder", "proj_out", "audio_proj_out", "rope"):
+        getattr(model, name).float()
+    params = dict(model.named_parameters())
+    pristine = {key: param.detach().clone() for key, param in params.items()}
+    audio_keys = ("audio_proj_in.weight", "audio_proj_out.weight")
+    turbo_key = "transformer_blocks.0.attn.to_out.0.weight"
+    original_audio_pointers = {key: params[key].data_ptr() for key in audio_keys}
+
+    def make_spec(label, keys, scale):
+        entries = []
+        for key in keys:
+            rows, columns = params[key].shape
+            a = torch.arange(1, 2 * columns + 1, dtype=torch.float32).reshape(2, columns) / 8
+            b = torch.arange(1, rows * 2 + 1, dtype=torch.float32).reshape(rows, 2) / 16
+            entries.append((key, a.to(params[key].dtype), b.to(params[key].dtype)))
+        return {"id": label, "label": label, "display_name": label, "steps": 6,
+                "scale": scale, "entries": entries}
+
+    turbo_sets = {"v1": make_spec("v1", [turbo_key], 1000.0),
+                  "v4": make_spec("v4", [turbo_key], 0.5)}
+    monkeypatch.setattr(h3_lora, "LARRY_FILE", "v1")
+    monkeypatch.setattr(h3_lora, "LARRY_V4_FILE", "v4")
+    monkeypatch.setattr(h3_lora, "DEFAULT_LORA", "larry_v4")
+    monkeypatch.setenv("H3_LIGHTX", "off")
+    monkeypatch.setattr(h3_lora, "_load_larry", lambda dim, filename, *args: turbo_sets[filename])
+    h3_lora.apply_lora(model)
+    state = model._lora_state
+    assert state["active"] == "larry_v4" and params[turbo_key].dtype == torch.bfloat16
+    assert not torch.equal(params[turbo_key], pristine[turbo_key])
+    assert not set(audio_keys) & state["base_weights"].keys()
+    assert all(params[key].dtype == torch.float32 and torch.equal(params[key], pristine[key]) for key in audio_keys)
+
+    # Ordinary adapters can overlap Turbo targets as well as introduce both FP32 audio projections.
+    ordinary = make_spec("audio-and-block", [*audio_keys, turbo_key], 1.0)
+    ordinary["target_scales"] = {audio_keys[0]: 0.5, audio_keys[1]: 2.0, turbo_key: 0.25}
+    pointers = None
+    sequence = [("larry_v4", 0.5), ("larry", -0.25), ("off", 1.0), ("larry_v4", 1.0),
+                ("larry", None), ("larry_v4", 0.5), ("off", None)]
+    for turbo, strength in sequence * 3:
+        stack = [] if strength is None else [{**ordinary, "scale": strength}]
+        # Simulate a binding left by a previous compiled forward; exercise the real invalidation function.
+        for block in model.transformer_blocks:
+            block._h3_aoti_binding = {"weights": {"stale": object()}}
+        h3_lora.set_active(model, turbo, custom_adapters=stack)
+        assert all(block._h3_aoti_binding == {} for block in model.transformer_blocks)
+        if pointers is None:
+            pointers = {key: param.data_ptr() for key, param in params.items()}
+            for key in audio_keys:
+                assert state["base_weights"][key].data_ptr() == original_audio_pointers[key]
+                assert params[key].data_ptr() != original_audio_pointers[key]
+        active = ([state["sets"][turbo]] if turbo != "off" else []) + stack
+        expected = {key: value.float().clone() for key, value in pristine.items()}
+        for spec in active:
+            for key, a, b in spec["entries"]:
+                scale = spec["scale"] * spec.get("target_scales", {}).get(key, 1.0)
+                expected[key] = expected[key] + (b.float() @ a.float()) * scale
+        for key, param in params.items():
+            assert param.dtype == pristine[key].dtype
+            assert torch.equal(param, expected[key].to(param.dtype)), (turbo, strength, key)
+            assert param.data_ptr() == pointers[key]
+        assert all(torch.equal(base, pristine[key]) for key, base in state["base_weights"].items())
+    assert state["active"] == "off" and state["custom"] == []
+    assert all(torch.equal(param, pristine[key]) for key, param in params.items())
+
+
 def test_ordinary_adapter_works_when_every_turbo_is_disabled(configured, monkeypatch):
     monkeypatch.setattr(h3_lora, "LARRY_FILE", "off")
     monkeypatch.setattr(h3_lora, "LARRY_V4_FILE", "off")

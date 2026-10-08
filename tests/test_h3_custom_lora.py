@@ -220,6 +220,8 @@ def test_cached_adapter_does_not_require_new_disk_space(fake_hub, monkeypatch):
 # https://huggingface.co/baka999/H3/blob/main/H3_VBVR_Pro_attn_only.safetensors (26,672-byte header, 208 tensors)
 # https://huggingface.co/baka999/H3/blob/main/Minimax_H3_Unlocked_V2.safetensors (68,359-byte header, 600 tensors)
 # The second file stores one scalar F32 alpha per module; five sampled scalar values were 16.0 (rank is 16).
+# https://huggingface.co/baka999/H3/blob/main/NSFW_ANIME_H3_V16-step00002250.safetensors (75,552-byte header, 606 tensors)
+# The third file adds audio input/output projections; ten sampled scalar alphas were 16.0 (rank is 16).
 OBSERVED_HEADER_EXCERPTS = {
     "H3_VBVR_Pro_attn_only.safetensors": {
         "diffusion_model.blocks.0.attn.out_proj.lora_A.weight": ("BF16", (16, 7168)),
@@ -235,6 +237,14 @@ OBSERVED_HEADER_EXCERPTS = {
         "lora_unet_blocks_0_attn_qkv_proj.lora_up.weight": ("F32", (21504, 16)),
         "lora_unet_blocks_0_mlp_fc1.lora_up.weight": ("F32", (28672, 16)),
         "lora_unet_blocks_0_mlp_fc2.lora_down.weight": ("F32", (16, 14336)),
+    },
+    "NSFW_ANIME_H3_V16-step00002250.safetensors": {
+        "lora_unet_audio_patch_proj.lora_down.weight": ("F32", (16, 32)),
+        "lora_unet_audio_patch_proj.lora_up.weight": ("F32", (5376, 16)),
+        "lora_unet_audio_patch_proj.alpha": ("F32", ()),
+        "lora_unet_final_layer_audio_out.lora_down.weight": ("F32", (16, 5376)),
+        "lora_unet_final_layer_audio_out.lora_up.weight": ("F32", (32, 16)),
+        "lora_unet_final_layer_audio_out.alpha": ("F32", ()),
     },
 }
 
@@ -275,6 +285,54 @@ def test_flattened_and_dotted_h3_module_grammar(module, expected):
     assert spec["target_scales"] == {expected: 4.0}
 
 
+# These target paths are taken from the pinned official H3 converter, independently of the loader's mapping.
+DIRECT_PROJECTIONS = [
+    ("video_patch_proj", "proj_in"),
+    ("audio_patch_proj", "audio_proj_in"),
+    ("condition_proj", "context_embedder"),
+    ("time_embedder.proj_in", "time_embedder.linear_1"),
+    ("time_embedder.proj_out", "time_embedder.linear_2"),
+    ("final_layer.adaln_proj.linear", "norm_out.linear"),
+    ("final_layer.video_out", "proj_out"),
+    ("final_layer.audio_out", "audio_proj_out"),
+]
+
+
+@pytest.mark.parametrize("reference,target", DIRECT_PROJECTIONS)
+@pytest.mark.parametrize("layout", ["flat_reference", "dotted_reference", "flat_diffusers", "peft_diffusers"])
+def test_direct_projection_layouts_preserve_factors_and_alpha(reference, target, layout):
+    # Non-square matrices with distinct rows expose accidental transposes, QKV splits or SwiGLU swaps.
+    a = torch.arange(6, dtype=torch.float32).reshape(2, 3) / 8
+    b = torch.arange(10, dtype=torch.float32).reshape(5, 2) / 4
+    if layout == "flat_reference":
+        data = kohya_tensors("lora_unet_" + reference.replace(".", "_"), a, b, 8)
+    elif layout == "dotted_reference":
+        module = "diffusion_model." + reference
+        data = {module + ".lora_A.weight": a, module + ".lora_B.weight": b, module + ".alpha": torch.tensor(8.0)}
+    elif layout == "flat_diffusers":
+        data = kohya_tensors("lora_transformer_" + target.replace(".", "_"), a, b, 8)
+    else:
+        module = "base_model.model.transformer." + target
+        data = {module + ".lora_A.default.weight": a, module + ".lora_B.default.weight": b,
+                module + ".alpha": torch.tensor(8.0)}
+    spec = custom.decode_adapter(data, {"ss_network_alpha": "2"}, {"lora_alpha": 4}, 3)
+    assert len(spec["entries"]) == 1
+    key, actual_a, actual_b = spec["entries"][0]
+    assert key == target + ".weight"
+    assert torch.equal(actual_a, a) and torch.equal(actual_b, b)
+    assert spec["target_scales"] == {key: 4.0}
+    assert torch.equal((actual_b @ actual_a) * spec["target_scales"][key], (b @ a) * 4)
+
+
+@pytest.mark.parametrize("reference,target", DIRECT_PROJECTIONS)
+def test_reference_and_diffusers_projection_aliases_cannot_double_apply(reference, target):
+    a, b = torch.ones(2, 3), torch.ones(5, 2)
+    data = kohya_tensors("lora_unet_" + reference.replace(".", "_"), a, b)
+    data.update(kohya_tensors("lora_unet_" + target.replace(".", "_"), a, b))
+    with pytest.raises(ValueError, match="same LoRA target"):
+        custom.decode_adapter(data, {}, {}, 3)
+
+
 @pytest.mark.parametrize("container,target", [
     ("blocks_0", "transformer_blocks.0"),
     ("token_refiner_blocks_1", "token_refiner.refiner_blocks.1"),
@@ -305,6 +363,8 @@ def test_native_diffusers_flat_swiglu_is_not_permuted_again():
     "lora_unet_blocks_0_attn_out_proj_extra", "lora_unet_double_blocks_0_img_attn_proj",
     "lora_unet_blocks_00_attn_out_proj", "lora_unet_token_refiner_blocks_0_adaln_proj_linear",
     "lora_unet_blocks_0_attn_out_projection", "lora_unet_left_right",
+    "lora_unet_patch_proj", "lora_unet_text_proj", "lora_unet_audio_patch_proj_extra",
+    "lora_unet_final_layer_audio_out_extra",
 ])
 def test_unknown_flattened_modules_are_not_guessed(module):
     with pytest.raises(ValueError, match="Unsupported flattened H3"):
@@ -342,6 +402,7 @@ def test_observed_user_formats_validate_against_real_tiny_h3(tmp_path, filename)
     model = MiniMaxH3Transformer3DModel(
         num_attention_heads=2, attention_head_dim=16, hidden_size=32, num_layers=1, num_refiner_layers=1,
         ffn_dim=64, text_dim=16, freq_dim=8, time_embed_hidden_dim=32, time_embed_dim=16, rope_freq_dim=2,
+        audio_in_channels=8,
     )
     data = {}
     if filename.startswith("H3_VBVR"):
@@ -354,6 +415,9 @@ def test_observed_user_formats_validate_against_real_tiny_h3(tmp_path, filename)
         for module, inputs, outputs in (("attn_out_proj", 32, 32), ("attn_qkv_proj", 32, 96),
                                         ("mlp_fc1", 32, 128), ("mlp_fc2", 64, 32)):
             data.update(kohya_tensors(f"lora_unet_blocks_0_{module}", torch.ones(16, inputs), torch.ones(outputs, 16), 16))
+        if filename.startswith("NSFW_ANIME"):
+            data.update(kohya_tensors("lora_unet_audio_patch_proj", torch.ones(16, 8), torch.ones(32, 16), 16))
+            data.update(kohya_tensors("lora_unet_final_layer_audio_out", torch.ones(16, 32), torch.ones(8, 16), 16))
     path = tmp_path / filename
     save_file(data, path)
     before = {name: tensor.clone() for name, tensor in model.named_parameters()}
@@ -361,5 +425,5 @@ def test_observed_user_formats_validate_against_real_tiny_h3(tmp_path, filename)
     spec["scale"] = 1.0
     _prepare_sets({filename: spec}, dict(model.named_parameters()))
     assert set(spec["target_scales"].values()) == {1.0}
-    assert len(spec["entries"]) == (8 if filename.startswith("H3_VBVR") else 6)
+    assert len(spec["entries"]) == (6 if filename.startswith("Minimax_") else 8)
     assert all(torch.equal(tensor, before[name]) for name, tensor in model.named_parameters())
