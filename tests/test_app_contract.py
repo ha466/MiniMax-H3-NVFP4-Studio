@@ -51,7 +51,7 @@ def test_single_launch_preserves_server_and_output_access():
     ]
 
 
-@pytest.mark.parametrize("name", ["larry", "larry_v4", "lightx", "off"])
+@pytest.mark.parametrize("name", ["larry", "larry_v4", "lightx", "dmad", "off"])
 @pytest.mark.parametrize("legacy", [True, False])
 def test_explicit_adapter_overrides_legacy_flag(name, legacy):
     resolve = load_functions("_resolve_lora")["_resolve_lora"]
@@ -72,7 +72,6 @@ def test_unknown_explicit_adapter_is_rejected(name):
 
 
 def config_namespace(monkeypatch, pipe):
-    monkeypatch.setitem(sys.modules, "h3_lora", types.ModuleType("h3_lora"))
     return load_functions(
         "studio_config", "_default_turbo",
         PIPE=pipe,
@@ -88,6 +87,8 @@ def test_studio_config_uses_loaded_adapter_metadata(monkeypatch):
     sets = {
         "larry": {"display_name": "Original Larry", "label": "repo/original.safetensors", "steps": 9},
         "larry_v4": {"display_name": "Larry v4 (step600 EMA)", "label": "repo/v4.safetensors", "steps": 7},
+        "dmad": {"display_name": "DMAD Full Critic (4-step)", "label": "repo/dmad.safetensors", "steps": 4,
+                 "sampler": "dmad"},
     }
     pipe = types.SimpleNamespace(transformer=types.SimpleNamespace(_lora_state={"sets": sets, "active": "larry_v4"}))
     config = config_namespace(monkeypatch, pipe)["studio_config"]()
@@ -100,8 +101,12 @@ def test_studio_config_uses_loaded_adapter_metadata(monkeypatch):
     assert config["loras"] == {
         "larry": {"label": "Original Larry", "source": "repo/original.safetensors", "steps": 9},
         "larry_v4": {"label": "Larry v4 (step600 EMA)", "source": "repo/v4.safetensors", "steps": 7},
+        "dmad": {"label": "DMAD Full Critic (4-step)", "source": "repo/dmad.safetensors", "steps": 4,
+                 "sampler": "dmad"},
         "off": {"label": "Off (base model)", "steps": 28},
     }
+    assert config["mode_settings"]["basic"]["loras"] == config["loras"]
+    assert config["mode_settings"]["reference"]["loras"] == config["loras"]
 
 
 @pytest.mark.parametrize("pipe", [None, types.SimpleNamespace(transformer=types.SimpleNamespace())])
@@ -114,8 +119,11 @@ def test_studio_config_before_adapter_load(monkeypatch, pipe):
 @pytest.mark.parametrize("active,sets,expected", [
     ("larry_v4", {"larry_v4": {}, "larry": {}}, "larry_v4"),
     ("lightx", {"larry_v4": {}, "lightx": {}}, "lightx"),
+    ("dmad", {"larry_v4": {}, "dmad": {}}, "dmad"),
     ("off", {"larry_v4": {}, "larry": {}}, "larry_v4"),
+    ("off", {"larry_v4": {}, "dmad": {}}, "larry_v4"),
     ("off", {"larry": {}}, "larry"),
+    ("off", {"dmad": {}}, "dmad"),
     ("off", {}, "off"),
 ])
 def test_accelerated_default_follows_premerged_or_available_weights(active, sets, expected):

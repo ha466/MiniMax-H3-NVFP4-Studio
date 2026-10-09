@@ -133,6 +133,102 @@ def test_prefixes_and_alpha_patterns():
     assert spec["target_scales"] == {"left.weight": 6.0}
 
 
+def test_dmad_native_attention_and_peft_feed_forward_pairs_preserve_row_order():
+    # Actual DMAD headers mix dotted down/up attention factors with PEFT A/B feed-forward factors.
+    modules = {
+        "transformer_blocks.0.attn.to_q": (".lora.down.weight", ".lora.up.weight", 5),
+        "transformer_blocks.49.attn.to_out.0": (".lora.down.weight", ".lora.up.weight", 4),
+        "token_refiner.refiner_blocks.1.attn.to_v": (".lora.down.weight", ".lora.up.weight", 5),
+        "transformer_blocks.0.ff.net.0.proj": (".lora_A.weight", ".lora_B.weight", 8),
+        "token_refiner.refiner_blocks.1.ff.net.2": (".lora_A.weight", ".lora_B.weight", 4),
+    }
+    data = {}
+    for module, (down, up, rows) in modules.items():
+        data[module + down] = torch.arange(6, dtype=torch.bfloat16).reshape(2, 3)
+        data[module + up] = torch.arange(rows * 2, dtype=torch.bfloat16).reshape(rows, 2)
+    spec = custom.decode_adapter(data, {"lora_alpha": "8"}, {}, 5)
+    assert len(spec["entries"]) == len(modules)
+    assert set(spec["target_scales"].values()) == {4.0}
+    for key, a, b in spec["entries"]:
+        module = key.removesuffix(".weight")
+        down, up, _ = modules[module]
+        assert torch.equal(a, data[module + down])
+        assert torch.equal(b, data[module + up])  # Native FF gate rows must not be swapped again.
+
+
+@pytest.mark.parametrize("down,up", [
+    (".lora_A.weight", ".lora.up.weight"), (".lora.down.weight", ".lora_B.weight"),
+    (".lora_down.weight", ".lora.up.weight"), (".lora.down.weight", ".lora_up.weight"),
+    (".lora_A.default.weight", ".lora.up.weight"),
+])
+def test_dmad_and_other_suffix_families_cannot_supply_each_others_missing_partner(down, up):
+    module = "transformer_blocks.0.attn.to_q"
+    data = {module + down: torch.ones(2, 3), module + up: torch.ones(5, 2)}
+    with pytest.raises(ValueError, match="Mixed LoRA"):
+        custom.decode_adapter(data, {}, {}, 5)
+
+
+@pytest.mark.parametrize("suffix,match", [
+    (".lora.down.weight", "Missing LoRA A/B"),
+    (".lora.down.default.weight", "Unsupported LoRA tensor"),
+])
+def test_dmad_missing_and_unknown_pair_suffixes_still_fail(suffix, match):
+    with pytest.raises(ValueError, match=match):
+        custom.decode_adapter({"transformer_blocks.0.attn.to_q" + suffix: torch.ones(2, 3)}, {}, {}, 5)
+
+
+def test_dmad_pair_aliases_and_reference_target_collisions_cannot_double_apply():
+    a, b = torch.ones(2, 3), torch.ones(5, 2)
+    module = "transformer_blocks.0.attn.to_out.0"
+    native = {module + ".lora.down.weight": a, module + ".lora.up.weight": b}
+    aliases = {**native, **{"transformer." + key: value for key, value in native.items()}}
+    with pytest.raises(ValueError, match="Ambiguous LoRA module aliases"):
+        custom.decode_adapter(aliases, {}, {}, 5)
+    collision = {**native, "blocks.0.attn.out_proj.lora_A.weight": a, "blocks.0.attn.out_proj.lora_B.weight": b}
+    with pytest.raises(ValueError, match="same LoRA target"):
+        custom.decode_adapter(collision, {}, {}, 5)
+    duplicated = {**native, module + ".lora_A.weight": a, module + ".lora_B.weight": b}
+    with pytest.raises(ValueError, match="Mixed LoRA"):
+        custom.decode_adapter(duplicated, {}, {}, 5)
+
+
+def test_all_dmad_module_paths_validate_against_a_real_tiny_h3_without_mutating_it(tmp_path):
+    pytest.importorskip("diffusers")
+    from diffusers import MiniMaxH3Transformer3DModel
+    from safetensors.torch import load_file
+    from h3_lora import _prepare_sets
+
+    # Both audited native headers have these six modules in all 50 transformer and two refiner blocks.
+    # Retain their block counts and rank while shrinking channel sizes, so this exercises every target on CPU.
+    model = MiniMaxH3Transformer3DModel(
+        num_attention_heads=1, attention_head_dim=8, hidden_size=8, num_layers=50, num_refiner_layers=2,
+        ffn_dim=16, in_channels=3, audio_in_channels=4, patch_size=(1, 1, 1), text_dim=4,
+        freq_dim=4, time_embed_hidden_dim=8, time_embed_dim=4, rope_freq_dim=1,
+    )
+    params = dict(model.named_parameters())
+    before = {key: value.detach().clone() for key, value in params.items()}
+    data, expected_keys = {}, set()
+    for container, count in (("transformer_blocks", 50), ("token_refiner.refiner_blocks", 2)):
+        for index in range(count):
+            for projection in ("attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0", "ff.net.0.proj", "ff.net.2"):
+                module = f"{container}.{index}.{projection}"
+                target = module + ".weight"
+                rows, columns = params[target].shape
+                down, up = (".lora.down.weight", ".lora.up.weight") if projection.startswith("attn.") else (
+                    ".lora_A.weight", ".lora_B.weight")
+                data[module + down] = torch.ones(128, columns, dtype=torch.bfloat16)
+                data[module + up] = torch.ones(rows, 128, dtype=torch.bfloat16)
+                expected_keys.add(target)
+    assert len(data) == 624
+    path = tmp_path / "dmad-tiny-native.safetensors"
+    save_file(data, path, metadata={"lora_alpha": "128", "lora_rank": "128"})
+    spec = custom.decode_adapter(load_file(path), {"lora_alpha": "128", "lora_rank": "128"}, {}, 8)
+    spec["scale"] = 1.0
+    assert _prepare_sets({"dmad": spec}, params) == expected_keys
+    assert len(spec["entries"]) == 312 and set(spec["target_scales"].values()) == {1.0}
+    assert all(torch.equal(value, before[key]) for key, value in params.items())
+
+
 @pytest.mark.parametrize("fault,match", [
     ("unknown", "Unsupported LoRA tensor"), ("missing", "Missing LoRA A/B"),
     ("rank", "matrix shapes"), ("nan", "finite floating"), ("dora", "DoRA"),

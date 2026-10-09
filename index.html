@@ -1656,6 +1656,12 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
         $("lora-hint").textContent = spec?.steps
           ? `Suggested: ${spec.steps} steps · Current: ${$("steps").value}`
           : "Your acceleration LoRA sets the recommended sampling steps.";
+        if (spec?.sampler === "dmad") {
+          $("lora-hint").textContent +=
+            " · You can also try 8 or 12 steps.";
+          if (state.mode === "basic" && (state.first || state.last))
+            $("lora-hint").textContent += " · DMAD keyframe use is experimental";
+        }
         if (state.mode === "reference" && $("lora").value !== "off")
           $("lora-hint").textContent +=
             " · Turbo quality with references is unverified";
@@ -2014,6 +2020,7 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
             state[key] = { file: files[0], url: URL.createObjectURL(files[0]),
               matchCanvasPending: key === "first" };
             renderFrame(key);
+            updateLoraHint();
             refreshRunState();
             if (files.length > 1)
               toast("Each keyframe slot uses only the first selected image.");
@@ -2029,6 +2036,7 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
           state[key] = null;
           input.value = "";
           renderFrame(key);
+          updateLoraHint();
           refreshRunState();
         };
         input.onchange = () => set([...input.files]);

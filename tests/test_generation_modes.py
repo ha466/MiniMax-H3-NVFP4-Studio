@@ -1,5 +1,6 @@
 """Cross-mode contracts without model downloads or GPU bookings."""
 
+from contextlib import contextmanager
 import os
 import sys
 import tempfile
@@ -177,11 +178,99 @@ def test_reference_worker_uses_shared_pipeline_and_active_stack_under_lock(monke
     monkeypatch.setattr(h3_lora, "set_active", switch)
     monkeypatch.setattr(h3_reference, "build_references", build)
     monkeypatch.setattr(torch, "Generator", FakeGenerator)
+    # An unrelated adapter must not import the DMAD sampler or its dependencies.
+    monkeypatch.setitem(sys.modules, "h3_dmad", None)
     ns = load_functions("_generate", "_generate_locked", PIPE=base, REF_PIPE=pipeline,
                         PLACEMENT="offload", _MODEL_LOCK=lock, time=time)
     output = ns["_generate"](FakeTensor(), "tags", None, None, 64, 96, 56, 28, 42,
                              "off", "reference", refs, prepared)
     assert output[0] == "video" and output[3] == "off"
+
+
+@pytest.mark.parametrize("mode", ["basic", "reference"])
+@pytest.mark.parametrize("steps", [4, 8, 12])
+@pytest.mark.parametrize("fails", [False, True])
+def test_dmad_worker_scopes_sampler_to_selected_pipeline_and_preserves_generator(monkeypatch, mode, steps, fails):
+    import h3_lora
+    import h3_reference
+
+    lock = ObservedLock()
+    events, refs, decoded = [], [object()], [object()]
+    initial_schedulers, adapted_schedulers = (object(), object()), (object(), object())
+    generator_seen = []
+
+    class Pipeline:
+        def __init__(self, name, transformer):
+            self.name, self.transformer = name, transformer
+            self.scheduler, self.audio_scheduler = initial_schedulers
+
+        def __call__(self, **kwargs):
+            assert lock.held_by_current_thread
+            assert self is selected
+            assert (self.scheduler, self.audio_scheduler) == adapted_schedulers
+            assert kwargs["generator"] is generator_seen[0]
+            assert kwargs["generator"].seed == 42
+            assert kwargs["num_inference_steps"] == steps
+            if mode == "basic":
+                assert (kwargs["image"], kwargs["last_image"]) == ("first", "last")
+                assert "references" not in kwargs
+            else:
+                assert kwargs["references"] is decoded and kwargs["output_type"] == "np"
+                assert "image" not in kwargs and "last_image" not in kwargs
+            events.append("pipeline")
+            if fails:
+                raise RuntimeError("simulated denoising failure")
+            return {"videos": ["video"], "audio": [FakeTensor()], "sampling_rate": 32000,
+                    "timesteps": list(range(steps))}
+
+    base = Pipeline("basic", object())
+    reference = Pipeline("reference", base.transformer)
+    selected = reference if mode == "reference" else base
+    other = base if mode == "reference" else reference
+
+    def switch(transformer, name):
+        assert lock.held_by_current_thread and transformer is base.transformer
+        assert name == "dmad"
+        events.append("switch")
+        return name
+
+    def build(actual):
+        assert lock.held_by_current_thread and actual is refs
+        return decoded
+
+    @contextmanager
+    def sampling(pipeline, generator):
+        assert lock.held_by_current_thread and pipeline is selected
+        assert isinstance(generator, FakeGenerator)
+        assert (other.scheduler, other.audio_scheduler) == initial_schedulers
+        generator_seen.append(generator)
+        events.append("enter")
+        pipeline.scheduler, pipeline.audio_scheduler = adapted_schedulers
+        try:
+            yield
+        finally:
+            assert lock.held_by_current_thread
+            pipeline.scheduler, pipeline.audio_scheduler = initial_schedulers
+            events.append("exit")
+
+    monkeypatch.setitem(sys.modules, "h3_dmad", types.SimpleNamespace(dmad_sampling=sampling))
+    monkeypatch.setattr(h3_lora, "set_active", switch)
+    monkeypatch.setattr(h3_reference, "build_references", build)
+    monkeypatch.setattr(torch, "Generator", FakeGenerator)
+    ns = load_functions("_generate", "_generate_locked", PIPE=base, REF_PIPE=reference,
+                        PLACEMENT="offload", _MODEL_LOCK=lock, time=time)
+    args = (FakeTensor(), "tags", "first", "last", 64, 96, 56, steps, 42, "dmad", mode, refs)
+    if fails:
+        with pytest.raises(RuntimeError, match="simulated denoising failure"):
+            ns["_generate"](*args)
+    else:
+        output = ns["_generate"](*args)
+        assert output[0] == "video" and output[3] == "dmad"
+        assert output[4]["denoise_iterations"] == steps
+    assert events == ["switch", "enter", "pipeline", "exit"]
+    assert not lock.held_by_current_thread
+    for pipeline in (base, reference):
+        assert (pipeline.scheduler, pipeline.audio_scheduler) == initial_schedulers
 
 
 @pytest.mark.parametrize("placement", ["pack", "lazy"])
@@ -205,6 +294,7 @@ def test_worker_places_transformer_before_merge_and_batches_vae_copies(monkeypat
     fake_torch.Generator = FakeGenerator
     fake_torch.cuda = types.SimpleNamespace(is_available=lambda: True, synchronize=lambda: events.append("sync"))
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "h3_dmad", None)
     def switch(*args):
         events.append("switch")
         return "larry_v4"

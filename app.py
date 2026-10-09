@@ -284,6 +284,8 @@ def _generate_locked(prompt_embeds, text_token_tags, image, last_image, height, 
     Only generated outputs and small scalar timing data come back: a `@spaces.GPU` return crosses a process
     boundary, while the full `PipelineState` still holds packed latents, rotary grids and row indices on the card.
     """
+    from contextlib import nullcontext
+
     import torch
 
     import h3_lora
@@ -331,9 +333,18 @@ def _generate_locked(prompt_embeds, text_token_tags, image, last_image, height, 
 
         if REF_PIPE is None:
             raise RuntimeError("The reference workflow is not ready")
-        state = REF_PIPE(**inputs, references=build_references(references), output_type="np")
+        pipeline = REF_PIPE
+        inputs.update(references=build_references(references), output_type="np")
     else:
-        state = PIPE(**inputs, image=image, last_image=last_image)
+        pipeline = PIPE
+        inputs.update(image=image, last_image=last_image)
+    sampling = nullcontext()
+    if active_lora == "dmad":
+        from h3_dmad import dmad_sampling
+
+        sampling = dmad_sampling(pipeline, inputs["generator"])
+    with sampling:
+        state = pipeline(**inputs)
     pipeline_seconds = synchronized_time() - pipeline_started
     frames, audio, sampling_rate = state.get("videos")[0], state.get("audio")[0].cpu(), state.get("sampling_rate")
     timesteps = state.get("timesteps")
@@ -399,8 +410,8 @@ def _resolve_lora(lora, use_lora) -> str:
     """An explicit LoRA wins; an empty value preserves the legacy `use_lora` mapping to `larry` / `off`."""
     if not lora:
         return "larry" if use_lora else "off"
-    if lora not in ("larry", "larry_v4", "lightx", "off"):
-        raise ValueError("lora must be one of: larry, larry_v4, lightx, off")
+    if lora not in ("larry", "larry_v4", "lightx", "dmad", "off"):
+        raise ValueError("lora must be one of: larry, larry_v4, lightx, dmad, off")
     return lora
 
 
@@ -411,7 +422,7 @@ def _default_turbo() -> str:
         return "off"
     if state["active"] in state["sets"]:
         return state["active"]
-    return next((name for name in ("larry_v4", "larry", "lightx") if name in state["sets"]), "off")
+    return next((name for name in ("larry_v4", "larry", "lightx", "dmad") if name in state["sets"]), "off")
 
 
 def generate(prompt, image_path=None, last_image_path=None, canvas=DEFAULT_CANVAS, duration=5, steps=6, seed=42,
@@ -532,8 +543,9 @@ def _generate_api(prompt: str, image_path: FileData | None = None, last_image_pa
                   reference_audios: list[FileData] | None = None, custom_loras: str = "[]",
                   request: Request = None) -> tuple[FileData, str, str]:
     """Generate a video with a synchronized soundtrack. Returns (video, report, refined prompt).
-    `lora` selects the turbo LoRA: `larry`, `larry_v4`, `lightx`, or `off`. Empty `lora` keeps the legacy Basic
+    `lora` selects the turbo LoRA: `larry`, `larry_v4`, `lightx`, `dmad`, or `off`. Empty `lora` keeps the legacy Basic
     `use_lora` mapping, or selects the startup Turbo in Reference mode. `/studio-config` lists UI defaults.
+    DMAD uses its own sampler: 4 steps means 4 denoising iterations; 8 or 12 steps can also be tried.
     """
     # `request` is injected by the event system, not an API input; its x-ip-token bills the conditioner to the caller.
     ip_token = request.headers.get("x-ip-token") if request is not None else None
@@ -577,7 +589,8 @@ def studio_config():
     state = getattr(PIPE.transformer, "_lora_state", None) if PIPE is not None else None
     sets = state["sets"] if state else {}
     loras = {
-        **{name: {"label": spec["display_name"], "source": spec["label"], "steps": spec["steps"]}
+        **{name: {"label": spec["display_name"], "source": spec["label"], "steps": spec["steps"],
+                  **({"sampler": spec["sampler"]} if "sampler" in spec else {})}
            for name, spec in sets.items()},
         "off": {"label": "Off (base model)", "steps": 28},
     }

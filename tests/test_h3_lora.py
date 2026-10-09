@@ -31,13 +31,16 @@ def adapter(label, keys, scale=1.0, rank=1):
 def configured(monkeypatch):
     sets = {"v1": adapter("v1", ["left"], 1000.0),
             "v4": adapter("v4", ["right"], 1.0, rank=2),
-            "lightx": adapter("lightx", ["left", "right"], 0.0625)}
+            "lightx": adapter("lightx", ["left", "right"], 0.0625),
+            "dmad": {**adapter("dmad", ["left", "right"], 0.875, rank=2), "steps": 4, "sampler": "dmad"}}
     monkeypatch.setattr(h3_lora, "LARRY_FILE", "v1")
     monkeypatch.setattr(h3_lora, "LARRY_V4_FILE", "v4")
+    monkeypatch.setattr(h3_lora, "DMAD_FILE", "mock_dmad.safetensors")
     monkeypatch.setattr(h3_lora, "DEFAULT_LORA", "larry")
     monkeypatch.setenv("H3_LIGHTX", "on")
     monkeypatch.setattr(h3_lora, "_load_larry", lambda dim, filename, *args: sets[filename])
     monkeypatch.setattr(h3_lora, "_load_lightx", lambda: sets["lightx"])
+    monkeypatch.setattr(h3_lora, "_load_dmad", lambda dim: sets["dmad"])
     return sets
 
 
@@ -60,7 +63,7 @@ def test_switches_rebuild_exactly_without_aliasing_or_storage_changes(configured
         assert base.data_ptr() == original_pointers[key]
         assert base.data_ptr() != pointers[key]
     # Include different target subsets, repeated no-ops, and updates large enough to destroy low bits if subtracted.
-    for name in ["larry_v4", "off", "lightx", "larry", "larry", "off"] * 12:
+    for name in ["larry_v4", "dmad", "off", "lightx", "dmad", "larry", "larry", "off"] * 12:
         assert h3_lora.set_active(model, name) == name
         expected = expected_weights(originals, state["sets"].get(name, {}))
         for key, param in model.named_parameters():
@@ -163,6 +166,7 @@ def test_failed_initial_merge_cannot_be_mistaken_for_success(configured, monkeyp
 def test_disabled_adapters_and_unknown_selection_are_explicit(configured, monkeypatch):
     monkeypatch.setattr(h3_lora, "LARRY_FILE", "off")
     monkeypatch.setattr(h3_lora, "LARRY_V4_FILE", "off")
+    monkeypatch.setattr(h3_lora, "DMAD_FILE", "off")
     monkeypatch.setenv("H3_LIGHTX", "off")
     model = TinyTransformer()
     assert h3_lora.apply_lora(model) is None
@@ -204,6 +208,117 @@ def test_v4_loader_reads_reference_format_and_selected_file(monkeypatch, tmp_pat
         assert key == f"transformer_blocks.0.attn.to_{'qkv'[i]}.weight"
         assert torch.equal(got_a, a)
         assert torch.equal(got_b, b[i * 3:(i + 1) * 3])
+
+
+@pytest.fixture
+def dmad_file(monkeypatch, tmp_path):
+    """Small native DMAD file with the exact mixed suffix families observed in both released headers."""
+    path = tmp_path / "dmad.safetensors"
+    rank = 128
+    data = {}
+    for module, columns, rows, down, up in [
+        ("transformer_blocks.0.attn.to_q", 3, 5, ".lora.down.weight", ".lora.up.weight"),
+        ("transformer_blocks.0.ff.net.0.proj", 3, 8, ".lora_A.weight", ".lora_B.weight"),
+        ("token_refiner.refiner_blocks.1.ff.net.2", 4, 3, ".lora_A.weight", ".lora_B.weight"),
+    ]:
+        data[module + down] = torch.arange(rank * columns, dtype=torch.bfloat16).reshape(rank, columns) / 128
+        data[module + up] = torch.arange(rows * rank, dtype=torch.bfloat16).reshape(rows, rank) / 128
+    metadata = {"lora_rank": "128", "lora_alpha": "128", "lora_scale": "1.0"}
+    save_file(data, path, metadata=metadata)
+    requests = []
+
+    def download(repo, filename, *, revision):
+        requests.append((repo, filename, revision))
+        return str(path)
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(hf_hub_download=download))
+    monkeypatch.setattr(h3_lora, "DMAD_REPO", "ZhengmingYu/DMAD")
+    monkeypatch.setattr(h3_lora, "DMAD_FILE", "minimax_h3/dmad_minimax_h3_4step_full_critic.safetensors")
+    monkeypatch.setattr(h3_lora, "DMAD_REVISION", "bcfb2f971bc2c999418c678707e70505a9ec88da")
+    monkeypatch.setattr(h3_lora, "DMAD_STRENGTH", 0.75)
+    return SimpleNamespace(path=path, data=data, metadata=metadata, requests=requests)
+
+
+@pytest.mark.parametrize("variant,label", [("full_critic", "Full Critic"), ("lora_critic", "Paper EMA")])
+def test_dmad_loader_pins_one_file_and_preserves_native_factors(dmad_file, monkeypatch, variant, label):
+    filename = f"minimax_h3/dmad_minimax_h3_4step_{variant}.safetensors"
+    monkeypatch.setattr(h3_lora, "DMAD_FILE", filename)
+    spec = h3_lora._load_dmad(5)
+    assert dmad_file.requests == [("ZhengmingYu/DMAD", filename, h3_lora.DMAD_REVISION)]
+    assert spec["display_name"] == f"DMAD {label} (4-step)"
+    assert spec["steps"] == 4 and spec["sampler"] == "dmad" and spec["scale"] == 0.75
+    assert set(spec["target_scales"].values()) == {1.0}
+    assert len(spec["entries"]) == 3
+    for key, a, b in spec["entries"]:
+        module = key.removesuffix(".weight")
+        down, up = (".lora.down.weight", ".lora.up.weight") if ".attn." in module else (
+            ".lora_A.weight", ".lora_B.weight")
+        assert a.device.type == b.device.type == "cpu"
+        assert a.dtype == b.dtype == torch.bfloat16
+        assert torch.equal(a, dmad_file.data[module + down])
+        assert torch.equal(b, dmad_file.data[module + up])
+
+
+@pytest.mark.parametrize("description", ["1.0", "0.25", "unused description"])
+def test_dmad_loader_applies_alpha_over_rank_once(dmad_file, description):
+    metadata = {**dmad_file.metadata, "lora_alpha": "64", "lora_scale": description}
+    save_file(dmad_file.data, dmad_file.path, metadata=metadata)
+    spec = h3_lora._load_dmad(5)
+    assert spec["scale"] == 0.75
+    assert set(spec["target_scales"].values()) == {0.5}
+
+
+@pytest.mark.parametrize("key,value,match", [
+    ("lora_rank", "64", "metadata rank"), ("lora_rank", "nan", "metadata rank"),
+    ("lora_rank", "garbage", "finite numbers"), ("lora_alpha", "nan", "finite"),
+    ("lora_alpha", "0", "positive"), ("lora_alpha", "-1", "positive"),
+])
+def test_dmad_loader_rejects_inconsistent_rank_and_alpha(dmad_file, key, value, match):
+    metadata = {**dmad_file.metadata, key: value}
+    save_file(dmad_file.data, dmad_file.path, metadata=metadata)
+    with pytest.raises(ValueError, match=match):
+        h3_lora._load_dmad(5)
+
+
+def test_dmad_loader_rejects_mixed_tensor_ranks(dmad_file):
+    data = dict(dmad_file.data)
+    for key in data:
+        if ".attn." in key:
+            data[key] = data[key][:64].contiguous() if ".down." in key else data[key][:, :64].contiguous()
+    save_file(data, dmad_file.path, metadata=dmad_file.metadata)
+    with pytest.raises(ValueError, match="one LoRA rank"):
+        h3_lora._load_dmad(5)
+
+
+def test_dmad_nonfinite_strength_fails_before_download(dmad_file, monkeypatch):
+    monkeypatch.setattr(h3_lora, "DMAD_STRENGTH", float("nan"))
+    with pytest.raises(ValueError, match="strength must be finite"):
+        h3_lora._load_dmad(5)
+    assert not dmad_file.requests
+
+
+@pytest.mark.parametrize("filename", ["off", "OFF", "none", ""])
+def test_dmad_can_be_disabled_without_loading_or_changing_startup(configured, monkeypatch, filename):
+    monkeypatch.setattr(h3_lora, "DMAD_FILE", filename)
+    monkeypatch.setattr(h3_lora, "DEFAULT_LORA", "larry_v4")
+
+    def unexpected_load(*args):
+        pytest.fail("disabled DMAD must not download a checkpoint")
+
+    monkeypatch.setattr(h3_lora, "_load_dmad", unexpected_load)
+    model = TinyTransformer()
+    h3_lora.apply_lora(model)
+    assert "dmad" not in model._lora_state["sets"]
+    assert model._lora_state["active"] == "larry_v4"
+
+
+def test_dmad_is_one_turbo_choice_and_can_be_selected_at_startup(configured, monkeypatch):
+    monkeypatch.setattr(h3_lora, "DEFAULT_LORA", "dmad")
+    model = TinyTransformer()
+    h3_lora.apply_lora(model)
+    assert h3_lora.available() == ["dmad", "larry", "larry_v4", "lightx", "off"]
+    assert model._lora_state["active"] == "dmad"
+    assert model._lora_state["sets"]["dmad"]["sampler"] == "dmad"
 
 
 def test_chunked_merge_and_dtype_change_rejection(configured, monkeypatch):
@@ -315,7 +430,7 @@ def test_multiple_ordinary_loras_compose_once_with_turbo_and_survive_turbo_off(c
     h3_lora.apply_lora(model)
     ordinary = [adapter("style", ["left"], 0.7), adapter("character", ["left", "right"], -0.4)]
     ordinary[0]["target_scales"] = {"left": 0.25}
-    for turbo in ("lightx", "off", "larry_v4", "off") * 5:
+    for turbo in ("lightx", "dmad", "off", "larry_v4", "dmad", "off") * 5:
         h3_lora.set_active(model, turbo, custom_adapters=ordinary)
         active = ([model._lora_state["sets"][turbo]] if turbo != "off" else []) + ordinary
         expected = {key: p.float().clone() for key, p in pristine.items()}
@@ -379,12 +494,15 @@ def test_fp32_audio_targets_added_after_bf16_turbo_restore_exactly(monkeypatch):
                 "scale": scale, "entries": entries}
 
     turbo_sets = {"v1": make_spec("v1", [turbo_key], 1000.0),
-                  "v4": make_spec("v4", [turbo_key], 0.5)}
+                  "v4": make_spec("v4", [turbo_key], 0.5),
+                  "dmad": make_spec("dmad", [turbo_key], 0.875)}
     monkeypatch.setattr(h3_lora, "LARRY_FILE", "v1")
     monkeypatch.setattr(h3_lora, "LARRY_V4_FILE", "v4")
+    monkeypatch.setattr(h3_lora, "DMAD_FILE", "mock_dmad.safetensors")
     monkeypatch.setattr(h3_lora, "DEFAULT_LORA", "larry_v4")
     monkeypatch.setenv("H3_LIGHTX", "off")
     monkeypatch.setattr(h3_lora, "_load_larry", lambda dim, filename, *args: turbo_sets[filename])
+    monkeypatch.setattr(h3_lora, "_load_dmad", lambda dim: turbo_sets["dmad"])
     h3_lora.apply_lora(model)
     state = model._lora_state
     assert state["active"] == "larry_v4" and params[turbo_key].dtype == torch.bfloat16
@@ -396,7 +514,7 @@ def test_fp32_audio_targets_added_after_bf16_turbo_restore_exactly(monkeypatch):
     ordinary = make_spec("audio-and-block", [*audio_keys, turbo_key], 1.0)
     ordinary["target_scales"] = {audio_keys[0]: 0.5, audio_keys[1]: 2.0, turbo_key: 0.25}
     pointers = None
-    sequence = [("larry_v4", 0.5), ("larry", -0.25), ("off", 1.0), ("larry_v4", 1.0),
+    sequence = [("larry_v4", 0.5), ("dmad", 0.75), ("larry", -0.25), ("off", 1.0), ("dmad", 1.0),
                 ("larry", None), ("larry_v4", 0.5), ("off", None)]
     for turbo, strength in sequence * 3:
         stack = [] if strength is None else [{**ordinary, "scale": strength}]
@@ -428,6 +546,7 @@ def test_fp32_audio_targets_added_after_bf16_turbo_restore_exactly(monkeypatch):
 def test_ordinary_adapter_works_when_every_turbo_is_disabled(configured, monkeypatch):
     monkeypatch.setattr(h3_lora, "LARRY_FILE", "off")
     monkeypatch.setattr(h3_lora, "LARRY_V4_FILE", "off")
+    monkeypatch.setattr(h3_lora, "DMAD_FILE", "off")
     monkeypatch.setenv("H3_LIGHTX", "off")
     model = TinyTransformer()
     pristine = {key: p.clone() for key, p in model.named_parameters()}
@@ -547,6 +666,25 @@ def test_default_is_larry_v4_and_explicit_environment_setting_still_wins(monkeyp
     for choice in ("larry", "off"):
         monkeypatch.setenv("H3_LORA_DEFAULT", choice)
         assert runpy.run_path(h3_lora.__file__)["DEFAULT_LORA"] == choice
+
+
+def test_dmad_environment_defaults_and_overrides(monkeypatch):
+    defaults = {
+        "DMAD_REPO": "ZhengmingYu/DMAD",
+        "DMAD_FILE": "minimax_h3/dmad_minimax_h3_4step_full_critic.safetensors",
+        "DMAD_REVISION": "bcfb2f971bc2c999418c678707e70505a9ec88da",
+        "DMAD_STRENGTH": 1.0,
+    }
+    for name in defaults:
+        monkeypatch.delenv("H3_" + name, raising=False)
+    settings = runpy.run_path(h3_lora.__file__)
+    assert {name: settings[name] for name in defaults} == defaults
+    overrides = {"DMAD_REPO": "owner/DMAD", "DMAD_FILE": "paper.safetensors",
+                 "DMAD_REVISION": "a" * 40, "DMAD_STRENGTH": 0.8}
+    for name, value in overrides.items():
+        monkeypatch.setenv("H3_" + name, str(value))
+    settings = runpy.run_path(h3_lora.__file__)
+    assert {name: settings[name] for name in overrides} == overrides
 
 
 @pytest.mark.parametrize("fail", [False, True])

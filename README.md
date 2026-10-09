@@ -69,7 +69,7 @@ SSE events, concurrency handling, ZeroGPU bookings and `gradio_client` compatibi
 Gradio owns `/config`; replacing it would break client discovery. The single
 `app.launch()` listens on `0.0.0.0:7860`, shows errors and allows Gradio to serve files from `OUTPUT_DIR`.
 
-The `/generate` API accepts `lora="larry"`, `"larry_v4"`, `"lightx"` or `"off"`. An explicit selection takes
+The `/generate` API accepts `lora="larry"`, `"larry_v4"`, `"lightx"`, `"dmad"` or `"off"`. An explicit selection takes
 precedence over the legacy `use_lora` boolean. In Basic mode, with `lora=""`, `use_lora=True` selects `larry` and
 `False` selects `off`, preserving older clients. Reference mode with an empty `lora` uses the available startup
 Turbo adapter when `use_lora=True`, or `off` when false. An unknown
@@ -142,7 +142,8 @@ without downloading tensor weights. Private or gated repositories work only when
 credentials have access; the browser does not request or save a Hugging Face token.
 
 Supported weights are **two-dimensional H3 reference-layout or diffusers/PEFT `lora_A` / `lora_B` pairs**, with or
-without the PEFT `.default` suffix, and recognized H3 Kohya/Comfy `lora_unet_…lora_down/lora_up` pairs.
+without the PEFT `.default` suffix, native diffusers `lora.down` / `lora.up` pairs, and recognized H3 Kohya/Comfy
+`lora_unet_…lora_down/lora_up` pairs.
 Reference QKV and SwiGLU rows receive the same conversion as the base model.
 Reference and flattened Kohya names also support the video/audio input and output projections, text projection
 and timestep projections. These direct projections are renamed without permuting their LoRA factors;
@@ -177,15 +178,28 @@ remains selectable, and legacy Basic API requests using only `use_lora` retain t
 | `larry` | [`larryvrh/MiniMax-H3-Turbo-Lora`](https://huggingface.co/larryvrh/MiniMax-H3-Turbo-Lora), `minimax_h3_turbo_4step_ema_ckpt850.safetensors` | 6 |
 | `larry_v4` | Same repository, `minimax_h3_turbo_v4_step600_ema.safetensors` | 6 (model card recommends 6–8) |
 | `lightx` | [`lightx2v/Minimax-h3-Turbo`](https://huggingface.co/lightx2v/Minimax-h3-Turbo), `minimax_h3_fl2v_turbo_4step_v0.1.safetensors` | 4 |
+| `dmad` | [`ZhengmingYu/DMAD`](https://huggingface.co/ZhengmingYu/DMAD), `minimax_h3/dmad_minimax_h3_4step_full_critic.safetensors` | 4 actual denoising iterations; 8 or 12 can also be tried |
 | `off` | No Turbo adapter; ordinary LoRAs, if selected, still apply | 28 |
 
 These are starting points, not quality or speed guarantees. Check the respective model cards when choosing
 strength, steps and input type. LoRA acceleration reduces the number of denoising steps; it does not reduce the
 base model's weight footprint.
 
+DMAD uses its official Full Critic checkpoint by default, pinned to revision
+`bcfb2f971bc2c999418c678707e70505a9ec88da`. To use the official Paper EMA variant in the same menu option, set
+`H3_DMAD_FILE=minimax_h3/dmad_minimax_h3_4step_lora_critic.safetensors`.
+Selecting DMAD also selects its re-noise sampler, with separate
+video/audio shifts of 12/2 and the same seeded CPU generator used for the initial latents. Its requested steps
+count actual model forwards: 4 means four iterations. The sampler is scoped to that request and restores the
+pipeline's original video/audio schedulers on completion or failure. The existing keyframe/reference loop still
+supplies its anchors. Official DMAD validation covers text-to-video-with-audio; keyframes and multimodal
+references in this app are experimental adaptations. This integration has not been timed or quality-tested on
+the Space. DMAD can be combined with ordinary LoRAs; their effect on the distilled model is unverified.
+
 `h3_lora.py` converts Larry's reference-model keys to the diffusers layout, including fused QKV splitting,
 SwiGLU gate/value reordering and the shared AdaLN layout. LightX uses native diffusers keys and its `alpha / rank`
-scale. Adapters are merged into the live parameters so AoTI can see them without runtime LoRA wrapper modules.
+scale. DMAD uses native diffusers attention `lora.down/up` and feed-forward `lora_A/B` pairs, with rank and alpha
+both 128. Adapters are merged into the live parameters so AoTI can see them without runtime LoRA wrapper modules.
 
 When the live parameters are on CUDA, switching merges 512-row FP32 chunks on that GPU. The immutable CPU base
 is staged in blocks of at most 256 MiB in its original dtype; each target's low-rank factors transfer once.
@@ -207,9 +221,10 @@ attempt rebuilds every captured target before inference.
 At initialization, the loader retains references to the original CPU tensors, normally backed by the downloaded
 safetensors files, and clones each affected live parameter once to separate it from that base. Subsequent
 switches use in-place copies, preserving the live storage used by compiled blocks. If initialization receives
-GPU parameters, it copies the base to CPU instead and keeps the existing GPU storage. The three default adapters
-together target 363 weights, whose original BF16 storage totals approximately **61.603 GiB**; their low-rank
-factors total approximately **2.74 GiB**.
+GPU parameters, it copies the base to CPU instead and keeps the existing GPU storage. The original three adapters
+(Larry v1/v4 and LightX) together target 363 weights, whose original BF16 storage totals approximately
+**61.603 GiB**; their low-rank factors total approximately **2.74 GiB**. Those figures are the original baseline;
+the additionally loaded DMAD checkpoint contributes approximately **1.384 GB** of factors and file storage.
 An ordinary adapter targeting previously untouched parameters captures their original values on first use, which
 can increase retained base storage beyond these figures.
 
@@ -243,8 +258,10 @@ quota because packing needs another on-disk representation.
 
 Retained base mappings keep the original transformer shards alive: the Spaces 0.51.3 pack cleanup cannot reclaim
 those files after packing. Plan for approximately **77.3 GB** of original model downloads plus **66.3 GB** of
-packed transformer data plus **2.94 GB** of the three adapters, before package caches, outputs and other files.
-That is about **146.5 GB** before overhead, very close to a 150 GB quota. The base strategy avoids writing another
+packed transformer data plus **2.94 GB** of the original three adapters, before package caches, outputs and other
+files. Adding the default **1.384 GB** DMAD file brings that **146.5 GB** baseline to about **147.9 GB** before
+overhead, very close to a 150 GB quota. Set `H3_DMAD_FILE=off` to skip its download and loading. Keeping additional
+DMAD checkpoint variants in the Hub cache also uses additional disk space. The base strategy avoids writing another
 checkpoint but does not promise lower disk usage or that this configuration fits every Space. Check the actual
 storage quota, startup RAM and peak usage for the selected placement and adapter set.
 
@@ -272,9 +289,10 @@ to placement, storage, CPU speed and whether AoTI is active; they do not guarant
 
 The result report separates remote conditioning, LoRA switching, placement, pipeline execution and request
 overhead (queue/startup/transfer). Pipeline execution includes media encoding, denoising and decoding; it is not
-divided by the requested steps as though all that time were transformer inference. The pinned scheduler counts
-the final zero in the requested sigma-grid size: 6 requested steps produce 5 denoising iterations. The report
-shows the executed schedule length when available. Disabling **Enhance prompt** avoids a remote rewrite, while
+divided by the requested steps as though all that time were transformer inference. For Larry, LightX and Turbo
+off, the pinned scheduler counts the final zero in the requested sigma-grid size: 6 requested steps produce
+5 denoising iterations. DMAD instead uses one extra grid point so 4 requested steps produce 4 denoising
+iterations. The report shows the executed schedule length when available. Disabling **Enhance prompt** avoids a remote rewrite, while
 the required text/media encoding still runs in the conditioner Space.
 
 ## Optional AoTI compilation
@@ -327,6 +345,10 @@ canvas labels and image preparation.
 | `H3_LIGHTX` | `on` | Set `off` to skip LightX. |
 | `H3_LIGHTX_REPO` | `lightx2v/Minimax-h3-Turbo` | LightX repository. |
 | `H3_LIGHTX_FILE` | `minimax_h3_fl2v_turbo_4step_v0.1.safetensors` | LightX checkpoint. |
+| `H3_DMAD_REPO` | `ZhengmingYu/DMAD` | DMAD repository. |
+| `H3_DMAD_FILE` | `minimax_h3/dmad_minimax_h3_4step_full_critic.safetensors` | Native DMAD checkpoint; `off` skips this adapter. Changing the file replaces the same `dmad` option. |
+| `H3_DMAD_REVISION` | `bcfb2f971bc2c999418c678707e70505a9ec88da` | Pinned DMAD Hub revision. |
+| `H3_DMAD_STRENGTH` | `1.0` | DMAD adapter strength. |
 | `H3_LORA_DEFAULT` | `larry_v4` | Startup selection among loaded adapters or `off`; matching this selection avoids a request-time merge. |
 | `H3_LORA_SWITCH_SECONDS` | Estimated by merge device | Optional non-negative GPU booking margin for adapter switching; see above. |
 | `H3_CUSTOM_LORA_MAX_FILE_BYTES` | `2147483648` (2 GiB) | Maximum downloaded ordinary-LoRA file size. |

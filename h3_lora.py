@@ -5,7 +5,7 @@ startup, before AoTI is installed. Keeping the originals preserves safetensors m
 them; otherwise their storage consumes ordinary host RAM. Subsequent switches always compute base + delta and
 copy into the live parameters. No rounded update is subtracted, and switching off restores the original bits.
 
-The adapters use two weight layouts:
+The adapters use reference or native diffusers weight layouts:
 
 * `larry` (`larryvrh/MiniMax-H3-Turbo-Lora`) targets the *reference* (ComfyUI) module tree — `blocks.N.attn.qkv_proj`,
   `blocks.N.mlp.fc1`, `token_refiner.blocks.N`, `final_layer.adaln_proj.linear` — with `alpha == rank` (scale 1).
@@ -20,8 +20,13 @@ The adapters use two weight layouts:
   `transformer_blocks.N.attn.to_q.lora_A.default.weight` and friends — rank 128, `alpha == 8`, so the fold scale is
   `8 / 128 = 0.0625` (matching `set_adapters(weights=1.0)` in their inference script). Keys map name-for-name.
 
+* `dmad` (`ZhengmingYu/DMAD`) uses native diffusers names with `.lora.down/up.weight` attention pairs and
+  `.lora_A/B.weight` feed-forward pairs, rank 128 and alpha 128. It uses the DMAD re-noise sampler with four model
+  evaluations by default and separate video/audio shifts of 12/2; its factors need no reference-layout conversion.
+
 `larry_v4` uses the same reference layout as `larry`. `H3_LORA` and `H3_LORA_V4` select their files (`off` skips
-loading either one), `H3_LIGHTX=off` skips lightx, and `H3_LORA_DEFAULT` selects the initial set or `off`.
+loading either one), `H3_LIGHTX=off` skips lightx, `H3_DMAD_FILE=off` skips DMAD, and `H3_LORA_DEFAULT` selects
+the initial set or `off`. DMAD defaults to Full Critic; selecting the Paper EMA file replaces it in the same slot.
 """
 
 from __future__ import annotations
@@ -40,6 +45,10 @@ LARRY_V4_FILE = os.environ.get("H3_LORA_V4", "minimax_h3_turbo_v4_step600_ema.sa
 LIGHTX_REPO = os.environ.get("H3_LIGHTX_REPO", "lightx2v/Minimax-h3-Turbo")
 LIGHTX_FILE = os.environ.get("H3_LIGHTX_FILE", "minimax_h3_fl2v_turbo_4step_v0.1.safetensors")
 LIGHTX_ALPHA = 8
+DMAD_REPO = os.environ.get("H3_DMAD_REPO", "ZhengmingYu/DMAD")
+DMAD_FILE = os.environ.get("H3_DMAD_FILE", "minimax_h3/dmad_minimax_h3_4step_full_critic.safetensors")
+DMAD_REVISION = os.environ.get("H3_DMAD_REVISION", "bcfb2f971bc2c999418c678707e70505a9ec88da")
+DMAD_STRENGTH = float(os.environ.get("H3_DMAD_STRENGTH", "1.0"))
 # The card's sharpness/artifact dial for the larry LoRA: >1 against blurry ghosting/smear, <1 against grain.
 LARRY_STRENGTH = float(os.environ.get("H3_LORA_STRENGTH", "1.0"))
 LARRY_V4_STRENGTH = float(os.environ.get("H3_LORA_V4_STRENGTH", "1.0"))
@@ -126,6 +135,45 @@ def _load_lightx() -> dict:
         "steps": 4,
         "scale": LIGHTX_ALPHA / ranks.pop(),
         "entries": entries,
+    }
+
+
+def _load_dmad(inner_dim: int) -> dict:
+    """Read one pinned native DMAD adapter on CPU, sharing the strict ordinary-adapter parser."""
+    from huggingface_hub import hf_hub_download
+    from safetensors import safe_open
+    from h3_custom_lora import decode_adapter
+
+    if not math.isfinite(DMAD_STRENGTH):
+        raise ValueError("DMAD strength must be finite")
+    path = hf_hub_download(DMAD_REPO, DMAD_FILE, revision=DMAD_REVISION)
+    with safe_open(path, framework="pt", device="cpu") as file:
+        metadata = file.metadata() or {}
+        tensors = {key: file.get_tensor(key) for key in file.keys()}
+    decoded = decode_adapter(tensors, metadata, {}, inner_dim)
+    ranks = {a.shape[0] for _, a, _ in decoded["entries"]}
+    if len(ranks) != 1:
+        raise ValueError(f"DMAD requires one LoRA rank, found {sorted(ranks)}")
+    rank = ranks.pop()
+    try:
+        declared_rank = float(metadata.get("lora_rank", rank))
+        alpha = float(metadata.get("lora_alpha", rank))
+    except (TypeError, ValueError) as error:
+        raise ValueError("DMAD rank and alpha metadata must be finite numbers") from error
+    if declared_rank != rank:
+        raise ValueError(f"DMAD metadata rank {declared_rank} does not match its tensor rank {rank}")
+    if not math.isfinite(alpha) or alpha <= 0:
+        raise ValueError("DMAD alpha must be positive and finite")
+    # Match the official loader: alpha/rank controls each delta, while the file's descriptive lora_scale
+    # metadata is not an additional multiplier or an equality constraint on alpha/rank.
+    variant = "Paper EMA" if "lora_critic" in DMAD_FILE else "Full Critic" if "full_critic" in DMAD_FILE else "Custom"
+    return {
+        **decoded,
+        "label": f"{DMAD_REPO}/{DMAD_FILE}",
+        "display_name": f"DMAD {variant} (4-step)",
+        "steps": 4,
+        "sampler": "dmad",
+        "scale": DMAD_STRENGTH,
     }
 
 
@@ -310,6 +358,8 @@ def apply_lora(transformer) -> str | None:
         sets["larry_v4"] = _load_larry(inner_dim, LARRY_V4_FILE, LARRY_V4_STRENGTH, "Larry v4 (step600 EMA)")
     if os.environ.get("H3_LIGHTX", "on").lower() not in ("", "off", "none"):
         sets["lightx"] = _load_lightx()
+    if DMAD_FILE.lower() not in ("", "off", "none"):
+        sets["dmad"] = _load_dmad(inner_dim)
     active = DEFAULT_LORA if DEFAULT_LORA in sets or DEFAULT_LORA == "off" else next(iter(sets), "off")
     params = dict(transformer.named_parameters())
     targets = _prepare_sets(sets, params)

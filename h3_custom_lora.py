@@ -31,6 +31,7 @@ _CACHE: OrderedDict = OrderedDict()
 _CACHE_LOCK = threading.RLock()
 _PAIR = re.compile(r"^(.*)\.lora_([AB])(?:\.default)?\.weight$")
 _DOWN_UP_PAIR = re.compile(r"^(.*)\.lora_(down|up)\.weight$")
+_DIFFUSERS_DOWN_UP_PAIR = re.compile(r"^(.*)\.lora\.(down|up)\.weight$")
 _ALPHA = re.compile(r"^(.*)\.(?:alpha|lora_alpha)$")
 
 # Kohya flattens module paths with underscores, which are also part of real H3 identifiers. Decode only this
@@ -161,7 +162,7 @@ def _normalize_name(name):
 
 
 def decode_adapter(tensors: dict, metadata: dict, adapter_config: dict, inner_dim: int) -> dict:
-    """Decode H3 reference/diffusers PEFT A/B or Kohya down/up pairs; reject unknown or ambiguous tensors."""
+    """Decode H3 reference/diffusers A/B or down/up pairs; reject unknown or ambiguous tensors."""
     from h3_lora import _larry_targets
 
     if adapter_config.get("use_dora") or adapter_config.get("use_rslora"):
@@ -172,18 +173,20 @@ def decode_adapter(tensors: dict, metadata: dict, adapter_config: dict, inner_di
     for key, value in tensors.items():
         match = _PAIR.fullmatch(key)
         down_up_match = _DOWN_UP_PAIR.fullmatch(key)
+        diffusers_match = _DIFFUSERS_DOWN_UP_PAIR.fullmatch(key)
         alpha_match = _ALPHA.fullmatch(key)
-        supported = match or down_up_match or alpha_match
+        pair_match = match or down_up_match or diffusers_match
+        supported = pair_match or alpha_match
         if supported:
             name = _normalize_name(supported[1])
             original = origins.setdefault(name, supported[1])
             if original != supported[1]:
                 raise ValueError(f"Ambiguous LoRA module aliases `{original}` and `{supported[1]}` map to `{name}`")
-        if match or down_up_match:
-            part = match[2] if match else {"down": "A", "up": "B"}[down_up_match[2]]
-            pair_format = "A/B" if match else "down/up"
+        if pair_match:
+            part = match[2] if match else {"down": "A", "up": "B"}[pair_match[2]]
+            pair_format = "A/B" if match else "Kohya down/up" if down_up_match else "Diffusers down/up"
             if formats.setdefault(name, pair_format) != pair_format:
-                raise ValueError(f"Mixed LoRA A/B and down/up pairs for `{name}`")
+                raise ValueError(f"Mixed LoRA pair formats for `{name}`: {formats[name]} and {pair_format}")
             if part in pairs.setdefault(name, {}):
                 raise ValueError(f"Duplicate LoRA {part} tensor for `{name}`")
             pairs[name][part] = value
@@ -194,7 +197,7 @@ def decode_adapter(tensors: dict, metadata: dict, adapter_config: dict, inner_di
         else:
             raise ValueError(
                 f"Unsupported LoRA tensor `{key}`; expected H3 reference/diffusers lora_A/lora_B "
-                "or Kohya lora_down/lora_up pairs"
+                "or Kohya/diffusers lora_down/lora_up or lora.down/lora.up pairs"
             )
     if not pairs:
         raise ValueError("LoRA file contains no supported A/B weight pairs")

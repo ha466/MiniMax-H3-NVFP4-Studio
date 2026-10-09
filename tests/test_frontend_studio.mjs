@@ -120,7 +120,7 @@ test("reference tokens match conditioner syntax and independent audio numbering"
   assert.equal(referenceTag("audios", 1), "<Audio 2>");
   assert.equal(referenceTag("videos", 0), "<Video 1>");
 });
-function inputFixture({ mode = "basic", legacy = false } = {}) {
+function inputFixture({ mode = "basic", legacy = false, loras = { off: {} } } = {}) {
   const saved = {
     prompt: "Scene",
     mode,
@@ -147,7 +147,7 @@ function inputFixture({ mode = "basic", legacy = false } = {}) {
     state,
     settings: () => saved,
     $: (id) => fields[id],
-    loraSpecs: () => ({ off: {} }),
+    loraSpecs: () => loras,
     validateLoras: () => [
       { source: "author/style", strength: 0.75, enabled: true },
     ],
@@ -178,6 +178,20 @@ test("mixed reference payload keeps media classes and excludes first/last frames
   assert.equal(input.reference_audios[0].mock_file, "audios");
   assert.equal(input.reference_videos[0].mock_file, "videos");
 });
+for (const mode of ["basic", "reference"])
+  test(`DMAD ${mode} payload retains the selected adapter and custom step count`, () => {
+    const loras = { dmad: { steps: 4, sampler: "dmad" } };
+    const fixture = inputFixture({ mode, loras });
+    fixture.saved.lora = "dmad";
+    fixture.saved.steps = 12;
+    if (mode === "reference") fixture.state.images.push({ file: "reference.png" });
+    const { input } = fixture.generationInputs();
+    assert.equal(input.lora, "dmad");
+    assert.equal(input.steps, 12);
+    assert.equal(JSON.parse(input.custom_loras)[0].strength, 0.75);
+    delete loras.dmad;
+    assert.throws(() => fixture.generationInputs(), /Turbo LoRA is unavailable/);
+  });
 test("reference mode cannot submit an empty or audio-only request", () => {
   const fixture = inputFixture({ mode: "reference" });
   assert.throws(() => fixture.generationInputs(), /image or video/);
@@ -207,6 +221,7 @@ function samplingConfig({ ready = true, preferred = "larry_v4" } = {}) {
       ? {
           larry_v4: { label: "Larry v4", steps: 6 },
           lightx: { label: "LightX", steps: 4 },
+          dmad: { label: "DMAD Full Critic (4-step)", steps: 4, sampler: "dmad" },
         }
       : {}),
     off: { label: "Off", steps: 28 },
@@ -354,15 +369,47 @@ test("manual Off and step choices survive mode switches and config refresh withi
   assert.equal(fixture.fields.lora.value, "off");
   assert.equal(fixture.fields.steps.value, 32);
 });
-test("startup respects a different available server Turbo and its own step recommendation", () => {
-  const fixture = samplingFixture(samplingConfig({ preferred: "lightx" }));
-  fixture.applySettings(
-    { mode: "reference", lora: "off", steps: 28 },
-    { restoreSampling: false },
-  );
-  fixture.applyStartupSampling();
-  assert.equal(fixture.fields.lora.value, "lightx");
-  assert.equal(fixture.fields.steps.value, 4);
+for (const preferred of ["lightx", "dmad"])
+  test(`startup respects server Turbo ${preferred} and its own step recommendation`, () => {
+    const fixture = samplingFixture(samplingConfig({ preferred }));
+    fixture.applySettings(
+      { mode: "reference", lora: "off", steps: 28 },
+      { restoreSampling: false },
+    );
+    fixture.applyStartupSampling();
+    assert.equal(fixture.fields.lora.value, preferred);
+    assert.equal(fixture.fields.steps.value, 4);
+  });
+test("DMAD hints explain optional steps without overwriting manual choices", () => {
+  const { fields, state } = samplingFixture();
+  fields.lora.value = "dmad";
+  fields.steps.value = 12;
+  fields["lora-hint"] = {};
+  fields["suggest-steps"] = {};
+  let persisted = 0;
+  const api = load(["modeSettings", "loraSpecs", "updateLoraHint", "suggestSteps"], {
+    state,
+    $: (id) => fields[id],
+    updateSliders() {},
+    persist() { persisted++; },
+  });
+  api.updateLoraHint();
+  assert.match(fields["lora-hint"].textContent, /Suggested: 4 steps · Current: 12/);
+  assert.match(fields["lora-hint"].textContent, /8 or 12 steps/);
+  assert.match(fields["lora-hint"].textContent, /keyframe use is experimental/);
+  assert.equal(fields.steps.value, 12);
+  assert.equal(persisted, 0);
+  api.suggestSteps();
+  assert.equal(fields.steps.value, 4);
+  assert.equal(persisted, 1);
+  state.mode = "reference";
+  fields.steps.value = 8;
+  api.updateLoraHint();
+  assert.equal(fields.steps.value, 8);
+  assert.match(fields["lora-hint"].textContent, /Turbo quality with references is unverified/);
+  fields.lora.value = "larry_v4";
+  api.updateLoraHint();
+  assert.doesNotMatch(fields["lora-hint"].textContent, /8 or 12|DMAD/);
 });
 test("a deliberate sampling choice while loading is not overwritten when Turbo appears", () => {
   const fixture = samplingFixture(samplingConfig({ ready: false }));
