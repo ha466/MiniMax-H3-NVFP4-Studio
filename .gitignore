@@ -1,3 +1,10 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+.env
+.hf_token
+*.mp4
+generated/
+outputs/
+out*.mp4
+

@@ -284,24 +284,66 @@ def build_references(references: list[dict]):
     return [classes[entry["kind"]].from_file(entry["path"]) for entry in references]
 
 
-def build_shared_reference_pipeline(base_pipe, model_repo: str):
-    """Build only the reference workflow; share every existing model/component by identity.
+from h3_runtime import is_nvfp4_transformer as _is_nvfp4_transformer
 
-    ``init_pipeline`` reads the small model index/config. No ``load_components`` or model download is performed.
-    The reference denoiser's component is named ``transformer_ref`` but receives the existing FL2VA transformer.
-    It therefore sees the same Turbo/custom LoRAs and AoTI bindings. Callers must use the same inference lock.
+
+def build_shared_reference_pipeline(
+    base_pipe,
+    model_repo: str,
+    *,
+    config_dir: str | None = None,
+    allow_lazy: bool | None = None,
+):
+    """Build only the reference workflow; share existing components without triggering model weight downloads.
+
+    In BF16 mode (default 2-arg path), ``transformer_ref`` aliases ``base_pipe.transformer`` and all loaded
+    components are verified by identity. In NVFP4/lazy mode (``config_dir`` provided, ``allow_lazy=True``,
+    ``H3NVFP4Transformer``, or ``_h3_nvfp4_lazy``), local config snapshots supply ``modular_model_index.json``
+    and ``transformer_ref``/VAEs may remain ``None`` until ``StageSwapManager`` loads them on demand.
     """
     from h3_split_blocks import MiniMaxH3Ref2VAGeneratorBlocks
 
-    names = ("vae", "audio_vae", "scheduler", "audio_scheduler", "image_processor", "video_processor")
-    missing = [name for name in ("transformer", *names) if getattr(base_pipe, name, None) is None]
-    if missing:
-        raise ValueError(f"Cannot build the shared reference workflow: missing loaded components {missing}.")
-    shared = {name: getattr(base_pipe, name) for name in names}
-    shared["transformer_ref"] = base_pipe.transformer
-    reference_pipe = MiniMaxH3Ref2VAGeneratorBlocks().init_pipeline(model_repo)
+    is_nvfp4 = _is_nvfp4_transformer(getattr(base_pipe, "transformer", None))
+    is_lazy = (
+        bool(allow_lazy)
+        if allow_lazy is not None
+        else bool(config_dir is not None or is_nvfp4 or getattr(base_pipe, "_h3_nvfp4_lazy", False))
+    )
+
+    core_names = ("scheduler", "audio_scheduler", "image_processor", "video_processor")
+    vae_names = ("vae", "audio_vae")
+    if is_lazy:
+        missing = [name for name in core_names if getattr(base_pipe, name, None) is None]
+        if missing:
+            raise ValueError(f"Cannot build the lazy reference workflow: missing core components {missing}.")
+        shared = {name: getattr(base_pipe, name) for name in core_names}
+        for name in vae_names:
+            if (comp := getattr(base_pipe, name, None)) is not None:
+                shared[name] = comp
+        if (t_ref := getattr(base_pipe, "transformer_ref", None)) is not None:
+            shared["transformer_ref"] = t_ref
+        init_target = config_dir
+        if init_target is None:
+            if os.path.isdir(str(model_repo)):
+                init_target = str(model_repo)
+            else:
+                from h3_runtime import ensure_config_snapshot
+
+                init_target = ensure_config_snapshot(model_repo, include_text_encoder=False)
+    else:
+        names = (*vae_names, *core_names)
+        missing = [name for name in ("transformer", *names) if getattr(base_pipe, name, None) is None]
+        if missing:
+            raise ValueError(f"Cannot build the shared reference workflow: missing loaded components {missing}.")
+        shared = {name: getattr(base_pipe, name) for name in names}
+        shared["transformer_ref"] = base_pipe.transformer
+        init_target = config_dir if config_dir is not None else model_repo
+
+    reference_pipe = MiniMaxH3Ref2VAGeneratorBlocks().init_pipeline(init_target)
     reference_pipe.update_components(**shared)
     for name, component in shared.items():
         if getattr(reference_pipe, name, None) is not component:
             raise RuntimeError(f"The reference pipeline did not retain shared component {name}.")
+    if is_lazy:
+        reference_pipe._h3_nvfp4_lazy = True
     return reference_pipe

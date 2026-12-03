@@ -5,23 +5,21 @@
 # head — whenever the PR updates.
 #
 #   665f578278365ea4a3318cb8c9b66ce6c01204b9 = refs/pull/14371/head at the time of this deploy
---extra-index-url https://download.pytorch.org/whl/cu130
+# Safe across Kaggle CUDA 12.x, Google Colab L4/A100/G4, and Hugging Face Spaces (uses environment Torch/CUDA).
 diffusers @ git+https://github.com/huggingface/diffusers.git@665f578278365ea4a3318cb8c9b66ce6c01204b9
-torch==2.11.0
-torchvision==0.26.0
-torchaudio==2.11.0
-# The Qwen3-VL processor decides the vision patch count, so a different minor changes the conditioning.
-transformers==5.8.0
-accelerate==1.14.0
-# diffusers pins <2.
-huggingface-hub==1.24.0
-gradio==6.20.0
-# Hugging Face Spaces supplies its own spaces version during the build; do not pin it here.
-# No `kernels` pin on purpose: the Hub attention backends want `kernels>=0.12.3`, and that version breaks
-# transformers 5.8.0 at import.
-# PyAV muxes the generated soundtrack onto the frames (`encode_video`).
+torch>=2.6.0
+torchvision
+torchaudio
+# Qwen3-VL processor patch-count compatibility.
+transformers>=5.8.0
+accelerate>=1.14.0
+huggingface-hub>=1.24.0
+gradio>=6.20.0
+safetensors>=0.8.0
+# Hugging Face Spaces supplies its own `spaces` version during build; do not pin it here.
+# PyAV probes media and muxes the generated soundtrack onto the frames (`encode_video`).
 av
 pillow
 numpy
 requests
-safetensors>=0.8.0
+triton>=3.0.0; sys_platform == "linux"

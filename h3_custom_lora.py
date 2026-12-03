@@ -21,6 +21,7 @@ from urllib.parse import unquote, urlparse
 import torch
 
 from h3_lora import REFERENCE_MODULES
+from h3_runtime import is_nvfp4_transformer as _is_nvfp4_transformer
 
 MAX_ADAPTERS = 4
 MAX_FILE_BYTES = int(os.environ.get("H3_CUSTOM_LORA_MAX_FILE_BYTES", str(2 * 1024**3)))
@@ -161,10 +162,24 @@ def _normalize_name(name):
     return name
 
 
-def decode_adapter(tensors: dict, metadata: dict, adapter_config: dict, inner_dim: int) -> dict:
-    """Decode H3 reference/diffusers A/B or down/up pairs; reject unknown or ambiguous tensors."""
-    from h3_lora import _larry_targets
+def _resolve_global_alpha(metadata: dict, adapter_config: dict, default_alpha: float | None = None):
+    if "lora_alpha" in adapter_config and adapter_config["lora_alpha"] is not None:
+        return adapter_config["lora_alpha"]
+    for key in ("lora_alpha", "ss_network_alpha", "alpha"):
+        if key in metadata and metadata[key] is not None:
+            return metadata[key]
+    return default_alpha
 
+
+def extract_lora_pairs(
+    tensors: dict,
+    metadata: dict,
+    adapter_config: dict,
+    *,
+    default_alpha: float | None = None,
+    max_rank: int | None = None,
+) -> list[dict]:
+    """Parse A/B or down/up tensor pairs and per-module alpha scales without Diffusers key conversion."""
     if adapter_config.get("use_dora") or adapter_config.get("use_rslora"):
         raise ValueError("DoRA and rank-stabilized LoRA formats are not supported")
     if adapter_config.get("modules_to_save") or adapter_config.get("bias", "none") != "none":
@@ -203,17 +218,20 @@ def decode_adapter(tensors: dict, metadata: dict, adapter_config: dict, inner_di
         raise ValueError("LoRA file contains no supported A/B weight pairs")
     if alphas.keys() - pairs.keys():
         raise ValueError("LoRA file contains alpha tensors without matching A/B pairs")
-    global_alpha = adapter_config.get("lora_alpha", metadata.get("lora_alpha", metadata.get("ss_network_alpha")))
+    global_alpha = _resolve_global_alpha(metadata, adapter_config, default_alpha=default_alpha)
     patterns = adapter_config.get("alpha_pattern", {})
     if not isinstance(patterns, dict):
         raise ValueError("adapter_config alpha_pattern must be an object")
-    entries, target_scales = [], {}
+
+    parsed = []
     for name, pair in sorted(pairs.items()):
         if set(pair) != {"A", "B"}:
             raise ValueError(f"Missing LoRA A/B partner for `{name}`")
         a, b = pair["A"], pair["B"]
         if a.ndim != 2 or b.ndim != 2 or a.shape[0] <= 0 or a.shape[0] != b.shape[1]:
             raise ValueError(f"Invalid LoRA matrix shapes for `{name}`")
+        if max_rank is not None and a.shape[0] > max_rank:
+            raise ValueError(f"LoRA rank {a.shape[0]} for `{name}` exceeds maximum supported rank {max_rank}")
         if not a.is_floating_point() or not b.is_floating_point() or not torch.isfinite(a).all() or not torch.isfinite(b).all():
             raise ValueError(f"LoRA weights for `{name}` must be finite floating-point tensors")
         rank = a.shape[0]
@@ -222,6 +240,17 @@ def decode_adapter(tensors: dict, metadata: dict, adapter_config: dict, inner_di
             raise ValueError(f"Ambiguous alpha_pattern for `{name}`")
         alpha = alphas.get(name, matches[0] if matches else global_alpha)
         scale = 1.0 if alpha is None else _number(alpha, "LoRA alpha") / rank
+        parsed.append({"name": name, "a": a, "b": b, "scale": scale})
+    return parsed
+
+
+def decode_adapter(tensors: dict, metadata: dict, adapter_config: dict, inner_dim: int) -> dict:
+    """Decode H3 reference/diffusers A/B or down/up pairs; reject unknown or ambiguous tensors."""
+    from h3_lora import _larry_targets
+
+    entries, target_scales = [], {}
+    for item in extract_lora_pairs(tensors, metadata, adapter_config):
+        name, a, b, scale = item["name"], item["a"], item["b"], item["scale"]
         is_reference = name in REFERENCE_MODULES or name.startswith(("blocks.", "token_refiner.blocks.", "final_layer."))
         if is_reference:
             if name.endswith(".attn.qkv_proj") and b.shape[0] != 3 * inner_dim:
@@ -239,6 +268,33 @@ def decode_adapter(tensors: dict, metadata: dict, adapter_config: dict, inner_di
     return {"entries": entries, "target_scales": target_scales}
 
 
+def decode_nvfp4_adapter(
+    tensors: dict,
+    metadata: dict,
+    adapter_config: dict,
+    inner_dim: int | None = None,
+    *,
+    default_alpha: float | None = None,
+    max_rank: int = 1024,
+) -> dict:
+    """Decode LoRA pairs preserving raw normalized module names for activation-space NVFP4 routing."""
+    del inner_dim
+    entries, target_scales = [], {}
+    for item in extract_lora_pairs(
+        tensors,
+        metadata,
+        adapter_config,
+        default_alpha=default_alpha,
+        max_rank=max_rank,
+    ):
+        name, a, b, scale = item["name"], item["a"], item["b"], item["scale"]
+        if name in target_scales:
+            raise ValueError(f"Multiple tensors map to the same LoRA target `{name}`")
+        entries.append((name, a, b))
+        target_scales[name] = scale
+    return {"entries": entries, "target_scales": target_scales, "nvfp4_layout": True}
+
+
 def _tensor_bytes(spec):
     # Reference QKV projections share A; count each storage only once.
     storages = {tensor.untyped_storage().data_ptr(): tensor.untyped_storage().nbytes()
@@ -246,7 +302,7 @@ def _tensor_bytes(spec):
     return sum(storages.values())
 
 
-def _load(source: dict, info, inner_dim: int) -> dict:
+def _load(source: dict, info, inner_dim: int, *, nvfp4: bool = False) -> dict:
     from huggingface_hub import hf_hub_download
     from safetensors import safe_open
 
@@ -255,7 +311,11 @@ def _load(source: dict, info, inner_dim: int) -> dict:
     size = file_info.size
     if size is None or size <= 0 or size > MAX_FILE_BYTES:
         raise ValueError(f"LoRA file size must be known and at most {MAX_FILE_BYTES / 1024**3:g} GiB")
-    identity = (source["repo_id"], source["commit"], source["filename"], inner_dim)
+    identity = (
+        (source["repo_id"], source["commit"], source["filename"], inner_dim, "nvfp4")
+        if nvfp4
+        else (source["repo_id"], source["commit"], source["filename"], inner_dim)
+    )
     with _CACHE_LOCK:
         if identity in _CACHE:
             _CACHE.move_to_end(identity)
@@ -290,7 +350,11 @@ def _load(source: dict, info, inner_dim: int) -> dict:
                 metadata = handle.metadata() or {}
                 # Own CPU storage permits removing the temporary download on Windows too.
                 tensors = {key: handle.get_tensor(key).clone() for key in handle.keys()}
-            spec = decode_adapter(tensors, metadata, config, inner_dim)
+            spec = (
+                decode_nvfp4_adapter(tensors, metadata, config, inner_dim)
+                if nvfp4
+                else decode_adapter(tensors, metadata, config, inner_dim)
+            )
         spec["bytes"] = _tensor_bytes(spec)
         spec["id"] = hashlib.sha256(repr(identity).encode()).hexdigest()
         spec["label"] = f"{source['repo_id']}/{source['filename']}@{source['commit'][:12]}"
@@ -319,6 +383,7 @@ def prepare_adapters(config, transformer) -> list[dict]:
         raise ValueError(f"Provide a list with at most {MAX_ADAPTERS} ordinary LoRAs")
     if not config:
         return []
+    nvfp4 = _is_nvfp4_transformer(transformer)
     inner_dim = transformer.config.num_attention_heads * transformer.config.attention_head_dim
     specs, seen, total_bytes = [], set(), 0
     for item in config:
@@ -338,11 +403,16 @@ def prepare_adapters(config, transformer) -> list[dict]:
         size = next(s.size for s in info.siblings if s.rfilename == source["filename"])
         if size is None or total_bytes + size > MAX_STACK_BYTES:
             raise ValueError(f"Combined ordinary LoRAs exceed the {MAX_STACK_BYTES / 1024**3:g} GiB limit")
-        decoded = _load(source, info, inner_dim)
+        decoded = _load(source, info, inner_dim, nvfp4=nvfp4)
         spec = {**decoded, "scale": strength}
         total_bytes += spec["bytes"]
         if total_bytes > MAX_STACK_BYTES:
             raise ValueError(f"Combined ordinary LoRAs exceed the {MAX_STACK_BYTES / 1024**3:g} GiB tensor limit")
         specs.append(spec)
-    _prepare_sets({f"custom:{i}": spec for i, spec in enumerate(specs)}, dict(transformer.named_parameters()))
+    if nvfp4:
+        from h3_lora_nvfp4 import prepare_nvfp4_specs
+
+        prepare_nvfp4_specs(specs, transformer)
+    else:
+        _prepare_sets({f"custom:{i}": spec for i, spec in enumerate(specs)}, dict(transformer.named_parameters()))
     return specs

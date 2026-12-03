@@ -1,7 +1,9 @@
-"""MiniMax-H3 `t2va` / `fl2va`, split deployment — the denoising half."""
+"""MiniMax-H3 `t2va` / `fl2va` / `ref2va`, NVFP4 multi-GPU / CPU-offload & split deployment."""
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import hashlib
 import os
 import tempfile
 import threading
@@ -10,19 +12,21 @@ import traceback
 import uuid
 from functools import cache
 
-# Before anything that could initialize CUDA: `import spaces` patches `torch.cuda` so the 72 GiB load can happen at
-# startup rather than on GPU time.
-import spaces
 from fastapi.responses import HTMLResponse
 from gradio import Request, Server
 from gradio.data_classes import FileData
 
+from h3_compat import gpu_task, should_enable_ncii_guard
+
 MODEL_REPO = os.environ.get("H3_MODEL_REPO", "MiniMaxAI/MiniMax-H3")
+NVFP4_REPO = os.environ.get("H3_NVFP4_REPO", "lilcheaty/MiniMax-H3-NVFP4")
+ENGINE = os.environ.get("H3_ENGINE", "nvfp4").lower()
+CONDITIONER_MODE = os.environ.get("H3_CONDITIONER_MODE", "auto").lower()
 CONDITIONER_SPACE = os.environ.get("H3_CONDITIONER", "multimodalart/qwen3vl-conditioner")
 # `pack` places the transformer at startup, `lazy` moves everything on the first GPU call, `offload` hands placement to
-# `ComponentsManager.enable_auto_cpu_offload`.
+# `ComponentsManager.enable_auto_cpu_offload`. Used by `H3_ENGINE=bf16`.
 PLACEMENT = os.environ.get("H3_PLACEMENT", "pack").lower()
-# cuDNN's fused attention is the default backend; performance depends on the GPU and request shape.
+# cuDNN's fused attention is the default backend for SM >= 8.0 in `bf16` mode; NVFP4 uses `PROFILE.attention_backend`.
 ATTENTION = os.environ.get("H3_ATTENTION", "_native_cudnn").lower()
 GPU_SIZE = os.environ.get("H3_GPU_SIZE", "xlarge")
 
@@ -77,18 +81,63 @@ OUTPUT_DIR = os.path.join(tempfile.gettempdir(), "h3-outputs")
 
 PIPE = None
 REF_PIPE = None
+COND_PIPE = None
 MANAGER = None
+STAGE_MANAGER = None
+PROFILE = None
+CONFIG_DIR: str | None = None
 LOAD_ERROR: str | None = None
 LOADED_IN: float | None = None
 LORA_STATUS: str | None = None
+_NVFP4_SHAPE_STUB = None
 _MODEL_LOCK = threading.RLock()
+_CONDITION_CACHE: OrderedDict = OrderedDict()
+_CONDITION_CACHE_LOCK = threading.RLock()
+_CONDITION_CACHE_MAX_ENTRIES = 4
+_CONDITION_CACHE_MAX_BYTES = 40 * 1024**2
+_TRUTHY = frozenset({"1", "t", "true", "yes", "on"})
+
+
+def _is_truthy(name: str, default: str = "0") -> bool:
+    return os.environ.get(name, default).strip().lower() in _TRUTHY
+
+
+def _configured_nvfp4_loras() -> dict[str, dict]:
+    """Return Turbo LoRA metadata from environment config without reading checkpoint weights."""
+    from h3_lora_nvfp4 import configured_loras
+
+    return configured_loras()
+
+
+def _get_nvfp4_shape_stub():
+    """Return a weightless `H3NVFP4Transformer` skeleton for custom LoRA shape validation."""
+    global _NVFP4_SHAPE_STUB
+    if _NVFP4_SHAPE_STUB is None:
+        from h3_nvfp4 import H3NVFP4Transformer
+
+        _NVFP4_SHAPE_STUB = H3NVFP4Transformer()
+    return _NVFP4_SHAPE_STUB
 
 
 def status() -> str:
     if LOAD_ERROR:
         return LOAD_ERROR
     if PIPE is None:
+        if _is_truthy("H3_LAZY_LOAD"):
+            return f"Lazy-load enabled (`{NVFP4_REPO}`) — waiting for first status or generation call."
+        if ENGINE == "nvfp4":
+            return f"Loading `{NVFP4_REPO}` (4-bit NVFP4 stack, 34.03 GB). Watch the logs."
         return f"Loading `{MODEL_REPO}` (transformer + VAEs, 77.3 GB). Watch the Space logs."
+
+    if STAGE_MANAGER is not None and PROFILE is not None:
+        import h3_runtime
+
+        cond_desc = "local Qwen3-VL NVFP4-AWQ" if CONDITIONER_MODE != "remote" else f"remote `{CONDITIONER_SPACE}`"
+        return (
+            f"Ready · NVFP4 4-bit (`{NVFP4_REPO}`) · {h3_runtime.format_profile_summary(PROFILE)} · "
+            f"{LORA_STATUS or 'no LoRA'} · loaded in {LOADED_IN:.0f}s · conditioner {cond_desc}"
+        )
+
     import h3_aoti
 
     return (
@@ -98,72 +147,200 @@ def status() -> str:
     )
 
 
+def _load_nvfp4_models(started: float) -> None:
+    global PIPE, REF_PIPE, COND_PIPE, STAGE_MANAGER, PROFILE, CONFIG_DIR, LOADED_IN, LORA_STATUS
+
+    import torch
+    from diffusers import MiniMaxH3Scheduler
+    from diffusers.image_processor import VaeImageProcessor
+    from diffusers.video_processor import VideoProcessor
+
+    import h3_lora
+    import h3_runtime
+    from h3_reference import build_shared_reference_pipeline
+    from h3_split_blocks import MiniMaxH3ConditionerBlocks, MiniMaxH3GeneratorBlocks
+
+    profile = h3_runtime.detect_hardware_profile()
+    include_text_encoder = CONDITIONER_MODE != "remote"
+    config_dir = h3_runtime.ensure_config_snapshot(MODEL_REPO, include_text_encoder=include_text_encoder)
+
+    try:
+        scheduler = MiniMaxH3Scheduler.from_config(config_dir, subfolder="scheduler")
+    except Exception:
+        scheduler = MiniMaxH3Scheduler(shift=12.0)
+    try:
+        audio_scheduler = MiniMaxH3Scheduler.from_config(config_dir, subfolder="audio_scheduler")
+    except Exception:
+        audio_scheduler = MiniMaxH3Scheduler(shift=3.0)
+
+    image_processor = VaeImageProcessor(vae_scale_factor=16)
+    video_processor = VideoProcessor(vae_scale_factor=16, do_normalize=False)
+
+    pipe = MiniMaxH3GeneratorBlocks().init_pipeline(config_dir)
+    pipe.update_components(
+        scheduler=scheduler,
+        audio_scheduler=audio_scheduler,
+        image_processor=image_processor,
+        video_processor=video_processor,
+    )
+    pipe._h3_nvfp4_lazy = True
+    pipe._h3_configured_loras = _configured_nvfp4_loras()
+
+    reference_pipe = build_shared_reference_pipeline(pipe, MODEL_REPO, config_dir=config_dir, allow_lazy=True)
+    cond_pipe = MiniMaxH3ConditionerBlocks().init_pipeline(config_dir) if include_text_encoder else None
+    if cond_pipe is not None:
+        cond_pipe.update_components(image_processor=image_processor)
+
+    def _load_conditioner():
+        from h3_local_conditioner import load_local_conditioner
+
+        return load_local_conditioner(NVFP4_REPO, config_dir=config_dir, profile=profile)
+
+    def _load_dit(mode_name: str, requested_lora: str | None = None):
+        from h3_nvfp4 import load_nvfp4_transformer
+
+        filename = (
+            "minimax_h3_ref2va_pruned_nvfp4.safetensors"
+            if mode_name == "reference"
+            else "minimax_h3_fl2va_pruned_nvfp4.safetensors"
+        )
+        dit = load_nvfp4_transformer(NVFP4_REPO, profile, filename=filename)
+        if requested_lora is not None:
+            h3_lora.apply_lora(dit, requested_lora=requested_lora)
+        elif profile.keep_dit_resident:
+            h3_lora.apply_lora(dit, lazy=_is_truthy("H3_LAZY_LORA"))
+        if profile.keep_dit_resident:
+            if mode_name == "basic":
+                pipe.update_components(transformer=dit)
+            else:
+                reference_pipe.update_components(transformer_ref=dit)
+        return dit
+
+    def _load_video_vae():
+        from h3_vae_loader import load_video_vae_fp16
+
+        target_dev = profile.devices[0] if profile.devices else torch.device("cpu")
+        return load_video_vae_fp16(NVFP4_REPO, config_dir=config_dir, device=target_dev, profile=profile)
+
+    def _load_audio_vae():
+        from h3_vae_loader import load_audio_vae_fp32
+
+        target_dev = profile.devices[0] if profile.devices else torch.device("cpu")
+        return load_audio_vae_fp32(NVFP4_REPO, config_dir=config_dir, device=target_dev)
+
+    stage_manager = h3_runtime.StageSwapManager(
+        profile,
+        load_conditioner_fn=_load_conditioner,
+        load_dit_fn=_load_dit,
+        load_video_vae_fn=_load_video_vae,
+        load_audio_vae_fn=_load_audio_vae,
+    )
+
+    lazy_mode = _is_truthy("H3_LAZY_LOAD")
+    prefetch_enabled = os.environ.get("H3_PREFETCH", "1").strip().lower() not in ("0", "false", "no", "off")
+    if prefetch_enabled and not lazy_mode:
+        files = [
+            "minimax_h3_fl2va_pruned_nvfp4.safetensors",
+            "vae/minimax_h3_video_vae_fp16.safetensors",
+            "vae/minimax_h3_audio_vae_fp32.safetensors",
+        ]
+        if include_text_encoder:
+            files.append("text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors")
+        if _is_truthy("H3_PRELOAD_REF2VA"):
+            files.append("minimax_h3_ref2va_pruned_nvfp4.safetensors")
+        for fname in files:
+            print(f"[nvfp4] prefetching {NVFP4_REPO}/{fname} ...", flush=True)
+            h3_runtime.resolve_nvfp4_file(NVFP4_REPO, fname)
+
+    lora_status = None
+    if not lazy_mode and profile.keep_dit_resident:
+        dit = stage_manager.acquire_dit("basic")
+        stage_manager.acquire_vaes_for_decode()
+        if profile.keep_conditioner_resident and include_text_encoder:
+            stage_manager.acquire_conditioner()
+        lora_status = getattr(dit, "_lora_state", {}).get("status")
+        if lora_status:
+            print(f"[nvfp4] {lora_status}", flush=True)
+    elif pipe._h3_configured_loras:
+        lora_names = ", ".join(f"`{k}`" for k in pipe._h3_configured_loras)
+        lora_status = (
+            f"LoRAs configured (activation-space, lazy): {lora_names} · "
+            f"default `{h3_lora.DEFAULT_LORA if h3_lora.DEFAULT_LORA in pipe._h3_configured_loras else next(iter(pipe._h3_configured_loras))}`"
+        )
+
+    PROFILE = profile
+    CONFIG_DIR = config_dir
+    STAGE_MANAGER = stage_manager
+    PIPE = pipe
+    REF_PIPE = reference_pipe
+    COND_PIPE = cond_pipe
+    LORA_STATUS = lora_status
+    LOADED_IN = time.time() - started
+    print(f"[nvfp4] ready in {LOADED_IN:.0f}s · {h3_runtime.format_profile_summary(profile)}", flush=True)
+
+
 def load_models() -> str | None:
-    """Load the denoising half at startup.
-    `MiniMaxH3GeneratorBlocks` declares `transformer`, `vae`, `audio_vae`, the two schedulers and `video_processor`,
-    so `load_components` fetches exactly those subfolders — `text_encoder/` and `transformer_ref/` are never touched.
-    Both autoencoders carry `_keep_in_fp32_modules` over every module and stay float32: a bfloat16 audio VAE decodes
-    the soundtrack roughly 20 dB too quiet.
-    """
+    """Load the runtime models at startup (NVFP4 4-bit staged by default, or `H3_ENGINE=bf16` fallback)."""
     global PIPE, REF_PIPE, MANAGER, LOAD_ERROR, LOADED_IN, LORA_STATUS
 
-    if PIPE is not None or LOAD_ERROR is not None:
+    with _MODEL_LOCK:
+        if PIPE is not None or LOAD_ERROR is not None:
+            return LOAD_ERROR
+
+        started = time.time()
+        try:
+            lower_duration_floor()
+            if ENGINE == "nvfp4":
+                _load_nvfp4_models(started)
+                return LOAD_ERROR
+
+            import torch
+            from diffusers import ComponentsManager
+
+            from h3_split_blocks import MiniMaxH3GeneratorBlocks
+
+            manager = ComponentsManager()
+            blocks = MiniMaxH3GeneratorBlocks()
+            print(f"[gen] loading {[c.name for c in blocks.expected_components]} from {MODEL_REPO} ...", flush=True)
+            pipe = blocks.init_pipeline(MODEL_REPO, components_manager=manager, collection="h3")
+            pipe.load_components(dtype=torch.bfloat16)
+
+            import h3_lora
+
+            LORA_STATUS = h3_lora.apply_lora(pipe.transformer)
+            if LORA_STATUS:
+                print(f"[gen] {LORA_STATUS}", flush=True)
+
+            pipe.vae.set_attention_backend("native")
+            pipe.audio_vae.set_attention_backend("native")
+            pipe.transformer.set_attention_backend(ATTENTION)
+
+            import h3_aoti
+
+            h3_aoti.maybe_load(pipe.transformer)
+
+            from h3_reference import build_shared_reference_pipeline
+
+            reference_pipe = build_shared_reference_pipeline(pipe, MODEL_REPO)
+
+            if PLACEMENT == "pack":
+                pipe.transformer.to("cuda")
+
+            if PLACEMENT == "offload":
+                manager.enable_auto_cpu_offload(device="cuda")
+                _arm_decode_hooks(pipe)
+
+            PIPE, REF_PIPE, MANAGER = pipe, reference_pipe, manager
+            LOADED_IN = time.time() - started
+            print(f"[gen] ready in {LOADED_IN:.0f}s", flush=True)
+        except Exception as error:
+            traceback.print_exc()
+            target_repo = NVFP4_REPO if ENGINE == "nvfp4" else MODEL_REPO
+            LOAD_ERROR = (
+                f"**Loading `{target_repo}` failed** after {time.time() - started:.0f}s: "
+                f"`{type(error).__name__}: {error}`"
+            )
         return LOAD_ERROR
-
-    started = time.time()
-    try:
-        import torch
-        from diffusers import ComponentsManager
-
-        from h3_split_blocks import MiniMaxH3GeneratorBlocks
-
-        lower_duration_floor()
-        manager = ComponentsManager()
-        blocks = MiniMaxH3GeneratorBlocks()
-        print(f"[gen] loading {[c.name for c in blocks.expected_components]} from {MODEL_REPO} ...", flush=True)
-        pipe = blocks.init_pipeline(MODEL_REPO, components_manager=manager, collection="h3")
-        pipe.load_components(dtype=torch.bfloat16)
-
-        # Load the enabled Turbo LoRAs and rebuild the selected weights from an immutable base before AoTI patches
-        # the blocks. Each LoRA family has its own loading switch; H3_LORA_DEFAULT selects the startup state.
-        import h3_lora
-
-        LORA_STATUS = h3_lora.apply_lora(pipe.transformer)
-        if LORA_STATUS:
-            print(f"[gen] {LORA_STATUS}", flush=True)
-
-        # Reference audio encoding needs native attention in the FP32 autoencoders.
-        pipe.vae.set_attention_backend("native")
-        pipe.audio_vae.set_attention_backend("native")
-        pipe.transformer.set_attention_backend(ATTENTION)
-
-        # Still startup, still free: an AoTI package carries no weights and opens its archive lazily inside the GPU
-        # worker. Off unless `H3_AOTI=1`.
-        import h3_aoti
-
-        h3_aoti.maybe_load(pipe.transformer)
-
-        from h3_reference import build_shared_reference_pipeline
-
-        reference_pipe = build_shared_reference_pipeline(pipe, MODEL_REPO)
-
-        if PLACEMENT == "pack":
-            # Scoped to the transformer. `spaces` packs every startup-resident CUDA tensor into a second on-disk copy,
-            # and packing all 77.3 GB busts the 150 GB storage quota; the 61.7 GB transformer alone fits. The ~10 GB of
-            # fp32 VAEs move on the first GPU call instead.
-            pipe.transformer.to("cuda")
-
-        if PLACEMENT == "offload":
-            manager.enable_auto_cpu_offload(device="cuda")
-            _arm_decode_hooks(pipe)
-
-        PIPE, REF_PIPE, MANAGER = pipe, reference_pipe, manager
-        LOADED_IN = time.time() - started
-        print(f"[gen] ready in {LOADED_IN:.0f}s", flush=True)
-    except Exception as error:
-        traceback.print_exc()
-        LOAD_ERROR = f"**Loading `{MODEL_REPO}` failed** after {time.time() - started:.0f}s: `{type(error).__name__}: {error}`"
-    return LOAD_ERROR
 
 
 def _arm_decode_hooks(pipe):
@@ -221,6 +398,107 @@ def encode_remote(prompt, image_path, last_image_path, canvas, num_frames, rewri
         return handle.get_tensor("prompt_embeds"), handle.get_tensor("text_token_tags"), metadata, plan
 
 
+def _file_digest(path: str | None) -> str:
+    if not path:
+        return ""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _cache_entry_bytes(prompt_embeds, text_token_tags) -> int:
+    total = 0
+    for tensor in (prompt_embeds, text_token_tags):
+        if hasattr(tensor, "numel") and hasattr(tensor, "element_size"):
+            total += int(tensor.numel()) * int(tensor.element_size())
+    return total
+
+
+def _encode_with_cache(
+    prompt, first, last, canvas, num_frames, *, upsample=False, ip_token=None, references=None
+):
+    """Condition locally or remotely with bounded CPU LRU caching (< 40 MiB, max 4 entries)."""
+    mode = "reference" if references is not None else "basic"
+    ref_sig = tuple((r["kind"], r["path"], r.get("size")) for r in references) if references else ()
+    cache_key = (
+        mode,
+        prompt,
+        _file_digest(first),
+        _file_digest(last),
+        canvas,
+        int(num_frames),
+        bool(upsample),
+        ref_sig,
+    )
+    with _CONDITION_CACHE_LOCK:
+        cached = _CONDITION_CACHE.get(cache_key)
+        if cached is not None:
+            _CONDITION_CACHE.move_to_end(cache_key)
+            return cached
+
+    cond_mode = globals().get("CONDITIONER_MODE", "auto")
+    stage_manager = globals().get("STAGE_MANAGER")
+    if upsample or cond_mode == "remote" or stage_manager is None:
+        try:
+            result = encode_remote(
+                prompt, first, last, canvas, num_frames, rewrite_prompt=upsample, ip_token=ip_token, references=references
+            )
+        except Exception as error:
+            if upsample:
+                raise RuntimeError(
+                    f"Prompt upsampling requires the remote conditioner Space (`{CONDITIONER_SPACE}`), which failed "
+                    f"({type(error).__name__}: {error}). Set `upsample=False` to run offline with local Qwen3-VL."
+                ) from error
+            raise
+    else:
+        from h3_split_blocks import run_local_conditioner
+
+        lock = globals().get("_MODEL_LOCK")
+        if lock is not None:
+            with lock:
+                result = run_local_conditioner(
+                    globals().get("COND_PIPE"),
+                    stage_manager,
+                    prompt,
+                    first,
+                    last,
+                    CANVASES[canvas],
+                    num_frames,
+                    references=references,
+                )
+        else:
+            result = run_local_conditioner(
+                globals().get("COND_PIPE"),
+                stage_manager,
+                prompt,
+                first,
+                last,
+                CANVASES[canvas],
+                num_frames,
+                references=references,
+            )
+
+    prompt_embeds, text_token_tags, metadata, plan = result
+    if hasattr(prompt_embeds, "detach"):
+        prompt_embeds = prompt_embeds.detach().cpu()
+    if hasattr(text_token_tags, "detach"):
+        text_token_tags = text_token_tags.detach().cpu()
+    entry = (prompt_embeds, text_token_tags, metadata, plan)
+    entry_bytes = _cache_entry_bytes(prompt_embeds, text_token_tags)
+    if entry_bytes <= _CONDITION_CACHE_MAX_BYTES:
+        with _CONDITION_CACHE_LOCK:
+            while _CONDITION_CACHE and (
+                len(_CONDITION_CACHE) >= _CONDITION_CACHE_MAX_ENTRIES
+                or sum(_cache_entry_bytes(v[0], v[1]) for v in _CONDITION_CACHE.values()) + entry_bytes
+                > _CONDITION_CACHE_MAX_BYTES
+            ):
+                _CONDITION_CACHE.popitem(last=False)
+            _CONDITION_CACHE[cache_key] = entry
+    return entry
+
+
 # Estimated GPU booking duration from the packed video rows: linear for the matmuls and quadratic for attention.
 # These historical coefficients are a scheduling estimate, not an inference-time guarantee; AoTI is optional.
 _DUR_B, _DUR_C = 1.1745e-4, 3.8396e-9
@@ -259,9 +537,12 @@ def get_duration(prompt_embeds, text_token_tags, image, last_image, height, widt
         reference_encode = 15 + 0.001 * extra_rows
     denoise = steps * (_DUR_B * rows + _DUR_C * rows**2)
     decode = _DECODE_BASE + _DECODE_PER_DEFAULT_CANVAS * (height * width * num_frames) / _DEFAULT_CANVAS_PIXELS
+    transformer = getattr(PIPE, "transformer", None)
+    if transformer is None and globals().get("STAGE_MANAGER") is not None:
+        transformer = _get_nvfp4_shape_stub()
     # Both pack and lazy merge after the transformer reaches CUDA; CPU startup timings do not apply.
     switch = h3_lora.switch_time_allowance(
-        getattr(PIPE, "transformer", None), custom_adapters,
+        transformer, custom_adapters,
         merge_device="cuda" if PLACEMENT in ("pack", "lazy") else "cpu",
     )
     booked = max(60, int(denoise + decode + reference_encode) + _PLACEMENT_ALLOWANCE + _PAD + switch)
@@ -269,13 +550,29 @@ def get_duration(prompt_embeds, text_token_tags, image, last_image, height, widt
     return booked
 
 
-@spaces.GPU(duration=get_duration, size=GPU_SIZE)
+@gpu_task(duration=get_duration, size=GPU_SIZE)
 def _generate(prompt_embeds, text_token_tags, image, last_image, height, width, num_frames, steps, seed, lora="larry",
               mode="basic", references=None, custom_adapters=None):
     # One shared transformer: a switch must not race another request's denoising loop.
     with _MODEL_LOCK:
         return _generate_locked(prompt_embeds, text_token_tags, image, last_image, height, width, num_frames, steps, seed,
                                 lora, mode, references, custom_adapters)
+
+
+def _normalize_video_frames_for_mux(frames):
+    """Convert `(F, C, H, W)` or `(C, F, H, W)` float tensors from `"pt"` decode into `(F, H, W, 3)` uint8."""
+    import torch
+
+    if not isinstance(frames, torch.Tensor):
+        return frames
+    if frames.ndim == 4:
+        if frames.shape[0] in (1, 3, 4) and frames.shape[1] not in (1, 3, 4):
+            frames = frames.permute(1, 2, 3, 0)
+        elif frames.shape[1] in (1, 3, 4) and frames.shape[-1] not in (1, 3, 4):
+            frames = frames.permute(0, 2, 3, 1)
+    if frames.is_floating_point():
+        frames = (frames.clamp(0.0, 1.0) * 255.0).round().to(torch.uint8)
+    return frames.contiguous().cpu()
 
 
 def _generate_locked(prompt_embeds, text_token_tags, image, last_image, height, width, num_frames, steps, seed, lora="larry",
@@ -291,6 +588,59 @@ def _generate_locked(prompt_embeds, text_token_tags, image, last_image, height, 
     import h3_lora
 
     worker_started = time.perf_counter()
+    stage_manager = globals().get("STAGE_MANAGER")
+
+    if stage_manager is not None:
+        from h3_split_blocks import run_staged_generation
+
+        generator = torch.Generator("cpu").manual_seed(int(seed))
+        inputs = dict(
+            prompt_embeds=prompt_embeds,
+            text_token_tags=text_token_tags,
+            height=height,
+            width=width,
+            num_frames=num_frames,
+            num_inference_steps=int(steps),
+            generator=generator,
+            output_type="pt",
+        )
+        if mode == "reference":
+            from h3_reference import build_references
+
+            inputs["references"] = build_references(references)
+        else:
+            inputs.update(image=image, last_image=last_image)
+
+        sampling_ctx = None
+        if lora == "dmad":
+            from h3_dmad import dmad_sampling
+
+            sampling_ctx = dmad_sampling
+
+        state = run_staged_generation(
+            PIPE,
+            globals().get("REF_PIPE"),
+            stage_manager,
+            mode,
+            inputs,
+            active_lora=lora,
+            custom_adapters=custom_adapters,
+            sampling_ctx=sampling_ctx,
+        )
+        frames = _normalize_video_frames_for_mux(state.get("videos")[0])
+        audio = state.get("audio")[0].cpu()
+        sampling_rate = state.get("sampling_rate")
+        active_lora = state.get("active_lora", lora)
+        timesteps = state.get("timesteps")
+        inner_timings = state.get("timings") or {}
+        timings = {
+            "lora_seconds": float(inner_timings.get("lora_seconds", 0.0)),
+            "placement_seconds": float(inner_timings.get("placement_seconds", 0.0)),
+            "pipeline_seconds": float(inner_timings.get("pipeline_seconds", 0.0)),
+            "worker_seconds": time.perf_counter() - worker_started,
+            "denoise_iterations": len(timesteps) if timesteps is not None else None,
+        }
+        return frames, audio, sampling_rate, active_lora, timings
 
     def synchronized_time():
         if hasattr(torch, "cuda") and torch.cuda.is_available():
@@ -418,17 +768,30 @@ def _resolve_lora(lora, use_lora) -> str:
 def _default_turbo() -> str:
     """Prefer the premerged startup adapter; still enable acceleration if startup was explicitly off."""
     state = getattr(getattr(PIPE, "transformer", None), "_lora_state", None)
-    if not state:
+    if state:
+        available_sets = {**state.get("configured", {}), **state["sets"]}
+        if state["active"] in available_sets:
+            return state["active"]
+        return next((name for name in ("larry_v4", "larry", "lightx", "dmad") if name in available_sets), "off")
+    configured = getattr(PIPE, "_h3_configured_loras", None) if PIPE is not None else None
+    if not configured:
         return "off"
-    if state["active"] in state["sets"]:
-        return state["active"]
-    return next((name for name in ("larry_v4", "larry", "lightx", "dmad") if name in state["sets"]), "off")
+    default_name = os.environ.get("H3_LORA_DEFAULT", "larry_v4")
+    if default_name in configured:
+        return default_name
+    return next((name for name in ("larry_v4", "larry", "lightx", "dmad") if name in configured), "off")
 
 
 def generate(prompt, image_path=None, last_image_path=None, canvas=DEFAULT_CANVAS, duration=5, steps=6, seed=42,
              upsample=False, use_lora=True, lora="", ip_token=None, mode="basic", reference_images=None,
              reference_videos=None, reference_audios=None, custom_loras="[]"):
     """One request. `upsample`/`use_lora` keep their defaults so a positional API client that predates them is unaffected."""
+    if PIPE is None and LOAD_ERROR is None and os.environ.get("H3_LAZY_LOAD", "").strip().lower() in (
+        "1", "t", "true", "yes", "on"
+    ):
+        loader = globals().get("load_models")
+        if callable(loader):
+            loader()
     if LOAD_ERROR:
         raise Exception(LOAD_ERROR)
     if PIPE is None:
@@ -453,7 +816,11 @@ def generate(prompt, image_path=None, last_image_path=None, canvas=DEFAULT_CANVA
     elif reference_images or reference_audios or reference_videos:
         raise ValueError("Switch to Reference mode to use reference media")
     # Hub requests, downloads and format checks happen outside GPU time. An empty stack explicitly clears it.
-    prepared = h3_custom_lora.prepare_adapters(custom_loras, PIPE.transformer)
+    stage_manager = globals().get("STAGE_MANAGER")
+    lora_target = getattr(PIPE, "transformer", None)
+    if lora_target is None and stage_manager is not None:
+        lora_target = _get_nvfp4_shape_stub()
+    prepared = h3_custom_lora.prepare_adapters(custom_loras, lora_target)
 
     temporary = []
     try:
@@ -465,9 +832,14 @@ def generate(prompt, image_path=None, last_image_path=None, canvas=DEFAULT_CANVA
             temporary.append(last)
 
         conditioned = time.time()
-        prompt_embeds, text_token_tags, metadata, plan = encode_remote(
-            prompt, first, last, canvas, num_frames, rewrite_prompt=upsample, ip_token=ip_token, references=references
-        )
+        if stage_manager is None:
+            prompt_embeds, text_token_tags, metadata, plan = encode_remote(
+                prompt, first, last, canvas, num_frames, rewrite_prompt=upsample, ip_token=ip_token, references=references
+            )
+        else:
+            prompt_embeds, text_token_tags, metadata, plan = _encode_with_cache(
+                prompt, first, last, canvas, num_frames, upsample=upsample, ip_token=ip_token, references=references
+            )
         condition_seconds = time.time() - conditioned
         height, width, resolved_frames = (int(metadata[key]) for key in ("height", "width", "num_frames"))
         if (height, width) != CANVASES[canvas] or resolved_frames != num_frames:
@@ -527,7 +899,6 @@ def generate(prompt, image_path=None, last_image_path=None, canvas=DEFAULT_CANVA
     return FileData(path=path), report, refined
 
 
-
 # ======================================================================
 # Server mode: Gradio's API engine (queue, SSE, concurrency, ZeroGPU,
 # gradio_client) under a fully custom studio frontend (index.html).
@@ -576,6 +947,8 @@ def reference_plan(reference_images: list[FileData] | None = None, reference_vid
 @app.get("/status")
 def studio_status():
     """Polled by the frontend: is the denoiser ready, and the human-readable status line."""
+    if PIPE is None and LOAD_ERROR is None and _is_truthy("H3_LAZY_LOAD"):
+        load_models()
     return {"ready": PIPE is not None and LOAD_ERROR is None, "status": status()}
 
 
@@ -586,8 +959,13 @@ def studio_config():
     import h3_custom_lora
     import h3_reference
 
-    state = getattr(PIPE.transformer, "_lora_state", None) if PIPE is not None else None
-    sets = state["sets"] if state else {}
+    state = getattr(getattr(PIPE, "transformer", None), "_lora_state", None) if PIPE is not None else None
+    if state:
+        sets = {**state.get("configured", {}), **state["sets"]}
+    elif PIPE is not None:
+        sets = getattr(PIPE, "_h3_configured_loras", {}) or {}
+    else:
+        sets = {}
     loras = {
         **{name: {"label": spec["display_name"], "source": spec["label"], "steps": spec["steps"],
                   **({"sampler": spec["sampler"]} if "sampler" in spec else {})}
@@ -597,7 +975,7 @@ def studio_config():
     default_lora = _default_turbo()
     common = {"min_duration": MIN_UI_DURATION, "max_duration": MAX_UI_DURATION,
               "default_canvas": DEFAULT_CANVAS, "loras": loras}
-    return {
+    payload = {
         "canvases": list(CANVASES),
         "default_canvas": DEFAULT_CANVAS,
         "min_duration": MIN_UI_DURATION,
@@ -626,6 +1004,17 @@ def studio_config():
             "max_total_mb": h3_custom_lora.MAX_STACK_BYTES // 1024**2,
         },
     }
+    profile = globals().get("PROFILE")
+    if profile is not None:
+        payload["hardware"] = {
+            "profile": profile.name,
+            "devices": [str(d) for d in profile.devices],
+            "dtype": str(profile.compute_dtype).removeprefix("torch."),
+            "native_nvfp4": profile.use_native_nvfp4,
+            "attention_backend": profile.attention_backend,
+            "engine": globals().get("ENGINE", "nvfp4"),
+        }
+    return payload
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -634,10 +1023,13 @@ def homepage():
         return f.read()
 
 
-import ncii_guard
+if should_enable_ncii_guard():
+    import ncii_guard
 
-ncii_guard.start()
-load_models()
+    ncii_guard.start()
+
+if not _is_truthy("H3_LAZY_LOAD"):
+    load_models()
 
 if __name__ == "__main__":
     # allowed_paths: the /gradio_api/file= route only serves whitelisted directories.

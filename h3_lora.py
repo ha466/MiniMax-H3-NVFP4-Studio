@@ -332,18 +332,28 @@ def _write_from_originals(state, params, name, targets):
 
 
 def available() -> list[str]:
-    """The LoRA sets that were loaded at startup, plus `off`."""
+    """The LoRA sets that were loaded or configured at startup, plus `off`."""
     state = getattr(_PIPE_TRANSFORMER, "_lora_state", None) if _PIPE_TRANSFORMER is not None else None
-    return sorted(state["sets"]) + ["off"] if state else ["off"]
+    if not state:
+        return ["off"]
+    names = set(state.get("sets", {})) | set(state.get("configured", {}))
+    return sorted(names) + ["off"]
 
 
 _PIPE_TRANSFORMER = None
 
 
-def apply_lora(transformer) -> str | None:
+from h3_runtime import is_nvfp4_transformer as _is_nvfp4_transformer
+
+
+def apply_lora(transformer, *, requested_lora: str | None = None, lazy: bool | None = None) -> str | None:
     """Load enabled adapters and retain the original weights once. Called before installing AoTI."""
     global _PIPE_TRANSFORMER
     _PIPE_TRANSFORMER = transformer
+    if _is_nvfp4_transformer(transformer):
+        import h3_lora_nvfp4
+
+        return h3_lora_nvfp4.apply_lora(transformer, requested_lora=requested_lora, lazy=lazy)
     if getattr(transformer, "_lora_state", None) is not None:
         state = transformer._lora_state
         if not state["valid"] or state["status"] is None:
@@ -431,6 +441,14 @@ def switch_time_allowance(transformer, custom_adapters: list[dict] | None = None
     """
     if merge_device not in (None, "cpu", "cuda"):
         raise ValueError("merge_device must be cpu, cuda or None")
+    if _is_nvfp4_transformer(transformer):
+        override = os.environ.get("H3_LORA_SWITCH_SECONDS")
+        if override is not None:
+            seconds = float(override)
+            if not math.isfinite(seconds) or seconds < 0:
+                raise ValueError("H3_LORA_SWITCH_SECONDS must be a finite non-negative number")
+            return math.ceil(seconds)
+        return 0
     state = getattr(transformer, "_lora_state", None)
     named_parameters = getattr(transformer, "named_parameters", None)
     params = {key: param for key, param in named_parameters()
@@ -466,6 +484,11 @@ def set_active(transformer, name: str, custom_adapters: list[dict] | None = None
     prepare_adapters() performs Hub I/O before GPU allocation; this function never downloads.
     """
     global _PIPE_TRANSFORMER
+    if _is_nvfp4_transformer(transformer):
+        import h3_lora_nvfp4
+
+        _PIPE_TRANSFORMER = transformer
+        return h3_lora_nvfp4.set_active(transformer, name, custom_adapters=custom_adapters)
     state = getattr(transformer, "_lora_state", None)
     if state is None:
         if name != "off":
