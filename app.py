@@ -1023,6 +1023,24 @@ def homepage():
         return f.read()
 
 
+if _is_truthy("H3_AGENT_API", "1"):
+    from h3_agent_api import register_agent_api
+
+    register_agent_api(
+        app,
+        generate_fn=lambda **kwargs: generate(**kwargs),
+        status_fn=lambda: {"ready": PIPE is not None and LOAD_ERROR is None, "status": status()},
+        config_fn=studio_config,
+        inspect_lora_fn=inspect_lora,
+        canvases=CANVASES,
+        default_canvas=DEFAULT_CANVAS,
+        min_duration=MIN_UI_DURATION,
+        max_duration=MAX_UI_DURATION,
+        output_dir_fn=lambda: OUTPUT_DIR,
+        model_name_fn=lambda: "minimax-h3-nvfp4" if ENGINE == "nvfp4" else "minimax-h3-bf16",
+        share_url_fn=lambda: getattr(app, "share_url", None),
+    )
+
 if should_enable_ncii_guard():
     import ncii_guard
 

@@ -39,33 +39,45 @@ Replaces the unquantized 77.3 GB BF16 DiT + 66.7 GB Qwen3-VL stack from `MiniMax
 
 On **T4, L4, and A100** (or Blackwell on CUDA 12.x), `h3_nvfp4_ops.py` executes a **zero-PTX bitwise E2M1 + FP8 E4M3FN Triton dequantizer** (with pure-PyTorch fallback) over load-time unswizzled `weight_scale`, avoiding SM 100 inline PTX crashes.
 
-## Quick Start (Google Colab & Kaggle)
+## Quick Start with `uv` (Single-Command Clone, Install & Share)
+
+`uv` installs dependencies significantly faster than `pip` and manages the environment automatically via [`launch_uv.sh`](launch_uv.sh) (plus [`pyproject.toml`](pyproject.toml)).
+
+### One-shot Linux VPS / GPU Server (clones, installs with `uv`, generates `H3_API_KEY`, shares UI + `/mcp` + `/v1/videos`)
+
+```bash
+(command -v uv >/dev/null || (curl -LsSf https://astral.sh/uv/install.sh | sh && export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH")) \
+  && { [ -d MiniMax-H3-NVFP4-Studio ] || git clone https://github.com/ha466/MiniMax-H3-NVFP4-Studio.git; } \
+  && cd MiniMax-H3-NVFP4-Studio \
+  && bash launch_uv.sh --share
+```
+
+### One-Cell Google Colab / Kaggle Notebook
+
+```python
+!bash -lc '(command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh -s -- -q) && export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH" && { [ -d MiniMax-H3-NVFP4-Studio ] || git clone https://github.com/ha466/MiniMax-H3-NVFP4-Studio.git; } && cd MiniMax-H3-NVFP4-Studio && bash launch_uv.sh --system --share'
+```
+
+> Add `--blackwell` on Colab G4 / RTX PRO 6000 (SM 12.0 + CUDA ≥ 13.0) to install `requirements-blackwell.txt` via `uv`. On restarts, pass `--skip-install` to launch immediately.
+
+### Manual `uv` Commands
 
 ```bash
 git clone https://github.com/ha466/MiniMax-H3-NVFP4-Studio.git
 cd MiniMax-H3-NVFP4-Studio
-pip install -r requirements.txt
+uv venv .venv && uv pip install --python .venv/bin/python -r requirements.txt
 
 # Optional on Google Colab G4 (SM 12.0 + CUDA >= 13.0) for native W4A4 kernels:
-pip install -r requirements-blackwell.txt
+uv pip install --python .venv/bin/python -r requirements-blackwell.txt
 
 # 1. Optional: prefetch compact NVFP4 checkpoints (~34.03 GB; add --include-ref2va for 46.56 GB)
-python colab_kaggle_launch.py --prefetch-only
+.venv/bin/python colab_kaggle_launch.py --prefetch-only
 
-# 2. Launch Gradio Studio (auto-enables --share on Colab/Kaggle)
-python colab_kaggle_launch.py --share
+# 2. Launch Gradio Studio + /mcp + /v1/videos with a public Gradio share tunnel
+bash launch_uv.sh --skip-install --share
 
 # 3. Or run headless single-video generation without opening the UI
-python colab_kaggle_launch.py --prompt "A rain-slicked neon street at night, footsteps and distant jazz" --lora lightx --steps 6 --output out.mp4
-```
-
-### Kaggle / Colab Notebook Cell
-
-```python
-!git clone https://github.com/ha466/MiniMax-H3-NVFP4-Studio.git
-%cd MiniMax-H3-NVFP4-Studio
-!pip install -q -r requirements.txt
-!python colab_kaggle_launch.py --share
+.venv/bin/python colab_kaggle_launch.py --prompt "A rain-slicked neon street at night, footsteps and distant jazz" --lora lightx --steps 6 --output out.mp4
 ```
 
 On Hugging Face Spaces, `app.py` detects ZeroGPU via `h3_compat` and applies `@spaces.GPU` cleanly while passing straight through on Kaggle, Colab, Linux, and Windows.
@@ -74,6 +86,8 @@ On Hugging Face Spaces, `app.py` detects ZeroGPU via `h3_compat` and applies `@s
 
 | File | Responsibility |
 |---|---|
+| `h3_agent_api.py` | Streamable HTTP MCP (`/mcp`), OpenAI-compatible `/v1/videos` API, FIFO job queue, SSRF checks, Bearer auth, tunnel-aware URLs |
+| `launch_uv.sh`, `pyproject.toml` | One-shot `uv` installer/launcher (`.venv` on VPS, `--system` on Colab/Kaggle, auto `H3_API_KEY` on `--share`) and `uv` project manifest |
 | `app.py` | FastAPI / Gradio server, `/status`, `/studio-config`, `/generate`, `/inspect_lora`, `/reference_plan`, staged NVFP4 execution + legacy `bf16` fallback |
 | `colab_kaggle_launch.py` | CLI launcher for Colab/Kaggle with `--prefetch-only`, `--profile`, `--share`, and headless `--prompt` generation |
 | `h3_compat.py` | ZeroGPU gating (`@gpu_task`), Colab/Kaggle detection, `ncii_guard` Linux gating, cross-platform RAM probe |
@@ -122,12 +136,75 @@ On Hugging Face Spaces, `app.py` detects ZeroGPU via `h3_compat` and applies `@s
 | `H3_GRADIO_SHARE` | Auto on Colab/Kaggle | Force `1` or `0` for Gradio public tunnel link in `colab_kaggle_launch.py` |
 | `H3_NCII_GUARD` | `0` | Set `1` on Linux Spaces to enable `ncii_guard` subprocess |
 | `H3_DISABLE_SPACES` | `0` | Force disabling ZeroGPU `@spaces.GPU` wrapper |
+| `H3_AGENT_API` | `1` | Set `0` to disable `/mcp` and `/v1/*` agent endpoints |
+| `H3_API_KEY` | unset | Bearer token required for `/mcp` and `/v1/*` when set |
+| `H3_PUBLIC_BASE_URL` | auto | External HTTPS base URL for returned `content_url` links behind a reverse proxy |
+| `H3_MAX_QUEUED_JOBS` | `16` | Maximum queued jobs waiting behind the active GPU job |
+| `H3_JOB_HISTORY_LIMIT` | `100` | Maximum job metadata records persisted in `OUTPUT_DIR/agent_jobs.json` |
+| `H3_ALLOW_REMOTE_MEDIA_URLS` | `1` | Set `0` to disallow fetching external `http(s)` keyframe/reference URLs |
+| `H3_ALLOW_PRIVATE_MEDIA_URLS` | `0` | Keep `0` on public hosts (SSRF protection blocks private/loopback/link-local IPs) |
+
+## Agent Access: MCP & OpenAI-Compatible API
+
+Alongside the Studio UI (`/`), `h3_agent_api.py` mounts both a Streamable HTTP MCP server and an OpenAI-compatible Video API on port `7860`, sharing one FIFO worker queue so agent calls and UI requests serialize safely on `_MODEL_LOCK`.
+
+- **MCP (Streamable HTTP JSON-RPC 2.0):** `POST /mcp` (`GET` → `405`, `DELETE` → `204`)
+  - Tools: `get_status`, `list_options`, `create_video_job`, `get_video_job`, `list_video_jobs`, `cancel_video_job`, `inspect_lora`
+  - Async by default (avoids client timeouts); pass `wait_seconds` (up to `300`) to long-poll.
+- **OpenAI-Compatible Video API:**
+  - `GET /v1/models`
+  - `POST /v1/videos` (JSON or `multipart/form-data` with `input_reference`; accepts `prompt`, `size` or `canvas`, `seconds` or `duration`, `steps`, `seed`, `lora`, `upsample`, `mode`, keyframes/references, `custom_loras`)
+  - `GET /v1/videos`, `GET /v1/videos/{video_id}`, `GET /v1/videos/{video_id}/content`, `DELETE /v1/videos/{video_id}`
+
+### Tunnel & VPS Hosting Notes
+
+- **Quick testing / Colab / Kaggle (`--share`):** Gradio's `frpc` tunnel forwards `/`, `/mcp`, and `/v1/*` on one `https://<random>.gradio.live` link (best-effort up to ~1 week, rotates on restart). `launch_uv.sh --share` automatically generates `H3_API_KEY` if unset and prints it at startup, and `h3_agent_api.py` auto-detects `X-Forwarded-Proto`, `X-Forwarded-Host`, `*.gradio.live`, and `app.share_url` when building `content_url`.
+- **Persistent GPU VPS:** Prefer HTTPS via Caddy, Nginx, Cloudflare Tunnel, or Tailscale in front of port `7860` instead of Gradio's shared relay, and set `H3_API_KEY` explicitly:
+
+```bash
+export H3_API_KEY="replace-with-a-long-random-secret"
+export H3_PUBLIC_BASE_URL="https://video.example.com"
+bash launch_uv.sh --no-share
+```
+
+### MCP Client Config Example
+
+```json
+{
+  "mcpServers": {
+    "minimax-h3": {
+      "url": "https://video.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer replace-with-a-long-random-secret"
+      }
+    }
+  }
+}
+```
+
+### OpenAI-Compatible API Example (`curl`)
+
+```bash
+# 1. Queue a video job
+curl -sS https://video.example.com/v1/videos \
+  -H "Authorization: Bearer $H3_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"minimax-h3","prompt":"A rain-slicked neon street at night, footsteps and distant jazz","size":"960x544","seconds":"5","lora":"larry_v4","steps":6}'
+
+# 2. Poll until status == "completed"
+curl -sS https://video.example.com/v1/videos/vid_... -H "Authorization: Bearer $H3_API_KEY"
+
+# 3. Download MP4
+curl -L https://video.example.com/v1/videos/vid_.../content \
+  -H "Authorization: Bearer $H3_API_KEY" -o out.mp4
+```
 
 ## Verification
 
 Run frontend checks, NVFP4 unit/mocked-hardware suites, and Space contract tests:
 ```bash
 node --test tests/test_frontend_studio.mjs
+python -m pytest -q tests/test_agent_api.py
 python -m pytest -q tests/test_nvfp4_ops.py tests/test_nvfp4_transformer_and_ref2va.py tests/test_h3_lora_nvfp4.py tests/test_vae_and_conditioner_loaders.py tests/test_runtime_profiles.py
 python -m pytest -q tests/test_app_contract.py tests/test_generation_modes.py tests/test_h3_reference.py tests/test_h3_lora.py tests/test_h3_custom_lora.py tests/test_h3_aoti.py tests/test_h3_dmad.py
 ```

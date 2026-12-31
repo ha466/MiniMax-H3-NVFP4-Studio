@@ -161,6 +161,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     share = args.share if args.share is not None else h3_compat.should_share_gradio()
+    if os.environ.get("H3_AGENT_API", "1").strip().lower() not in ("0", "f", "false", "no", "off"):
+        auth_state = "Bearer auth via H3_API_KEY" if os.environ.get("H3_API_KEY", "").strip() else "OPEN (set H3_API_KEY!)"
+        print(
+            f"[launch] agent endpoints on the same URL: POST /mcp · GET /v1/models · POST /v1/videos · auth={auth_state}",
+            flush=True,
+        )
+        if share:
+            print(
+                "[launch] append /mcp or /v1/videos to the printed https://*.gradio.live URL once live.",
+                flush=True,
+            )
     print(f"[launch] starting Gradio UI on 0.0.0.0:{args.port} (share={share})", flush=True)
     app.app.launch(
         show_error=True,
