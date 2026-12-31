@@ -832,6 +832,11 @@ def generate(prompt, image_path=None, last_image_path=None, canvas=DEFAULT_CANVA
             temporary.append(last)
 
         conditioned = time.time()
+        print(
+            f"[gen] conditioning · mode={mode} · {canvas} · {num_frames}f · steps={int(steps)} · "
+            f"seed={int(seed)} · lora={lora or 'default'}",
+            flush=True,
+        )
         if stage_manager is None:
             prompt_embeds, text_token_tags, metadata, plan = encode_remote(
                 prompt, first, last, canvas, num_frames, rewrite_prompt=upsample, ip_token=ip_token, references=references
@@ -841,6 +846,7 @@ def generate(prompt, image_path=None, last_image_path=None, canvas=DEFAULT_CANVA
                 prompt, first, last, canvas, num_frames, upsample=upsample, ip_token=ip_token, references=references
             )
         condition_seconds = time.time() - conditioned
+        print(f"[gen] conditioned in {condition_seconds:.1f}s ({plan.get('num_text_tokens', '?')} text tokens)", flush=True)
         height, width, resolved_frames = (int(metadata[key]) for key in ("height", "width", "num_frames"))
         if (height, width) != CANVASES[canvas] or resolved_frames != num_frames:
             raise RuntimeError("The conditioner returned a different canvas or duration; please retry")
@@ -861,6 +867,7 @@ def generate(prompt, image_path=None, last_image_path=None, canvas=DEFAULT_CANVA
                 return image.convert("RGB")
 
         started = time.time()
+        print(f"[gen] denoising + decoding · {rows:,} packed rows · {width}x{height} · {num_frames}f", flush=True)
         frames, audio, sampling_rate, active_lora, timings = _generate(
             prompt_embeds, text_token_tags, keyframe(first), keyframe(last), height, width, num_frames,
             steps, seed, lora, mode, references, prepared

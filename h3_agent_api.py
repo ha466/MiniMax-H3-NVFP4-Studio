@@ -12,6 +12,7 @@ import binascii
 from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import hmac
 import ipaddress
 import json
@@ -21,6 +22,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -69,6 +71,148 @@ _DATA_URI_RE = re.compile(r"^data:([^;,]+)?(?:;base64)?,(.*)$", re.DOTALL | re.I
 _SIZE_RE = re.compile(r"^\s*(\d+)\s*[xX]\s*(\d+)\s*$")
 _HOST_HEADER_RE = re.compile(r"^[A-Za-z0-9._\-\[\]:]+$")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
+_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_LOG_TAG_RE = re.compile(r"^\[([a-zA-Z0-9_.-]+)\]\s*(.*)$")
+_SECRET_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
+_HF_TOKEN_RE = re.compile(r"\bhf_[A-Za-z0-9]{16,}\b")
+
+
+def _redact_log_text(text: str) -> str:
+    cleaned = _ANSI_RE.sub("", text)
+    api_key = os.environ.get("H3_API_KEY", "").strip()
+    if api_key:
+        cleaned = cleaned.replace(api_key, "[REDACTED]")
+    hf_token = os.environ.get("HF_TOKEN", "").strip()
+    if hf_token:
+        cleaned = cleaned.replace(hf_token, "[REDACTED]")
+    cleaned = _SECRET_BEARER_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _HF_TOKEN_RE.sub("hf_[REDACTED]", cleaned)
+    return cleaned
+
+
+def _infer_log_meta(message: str, default_level: str = "info", default_source: str = "server") -> tuple[str, str, str]:
+    source = default_source
+    body = message
+    match = _LOG_TAG_RE.match(message)
+    if match:
+        source = match.group(1).lower()
+        body = match.group(2)
+    level = default_level
+    lowered = body.lower()
+    if level != "error" and any(tok in lowered for tok in ("traceback", "failed", "error:", "exception", "runtimeerror", "valueerror", "cuda out of memory")):
+        level = "error"
+    elif level == "info" and any(tok in lowered for tok in ("warn", "is unset", "open without auth", "disabled", "retry", "restarted", "cancelled", "fallback")):
+        level = "warn"
+    return source, level, body
+
+
+class LogBuffer:
+    """Thread-safe ring buffer capturing structured server events and optional stdout/stderr lines."""
+
+    def __init__(self, max_lines: int = 400) -> None:
+        self._max_lines = max(50, int(max_lines))
+        self._lock = threading.Lock()
+        self._entries: deque[dict[str, Any]] = deque(maxlen=self._max_lines)
+        self._next_seq = 1
+        self._installed_streams = False
+        self._tls = threading.local()
+
+    def add(self, message: str, *, level: str = "info", source: str = "server") -> dict[str, Any] | None:
+        text = _redact_log_text(str(message)).rstrip("\r\n")
+        if not text.strip():
+            return None
+        inferred_source, inferred_level, body = _infer_log_meta(text, default_level=level, default_source=source)
+        now = datetime.now(timezone.utc)
+        entry = {
+            "seq": 0,
+            "ts": now.isoformat().replace("+00:00", "Z"),
+            "level": inferred_level,
+            "source": inferred_source,
+            "message": body,
+        }
+        with self._lock:
+            entry["seq"] = self._next_seq
+            self._next_seq += 1
+            self._entries.append(entry)
+        return entry
+
+    def since(self, since_seq: int = 0, limit: int = 200) -> tuple[list[dict[str, Any]], int, int]:
+        clamped = max(1, min(int(limit), self._max_lines))
+        with self._lock:
+            entries = [e for e in self._entries if e["seq"] > since_seq]
+            if len(entries) > clamped:
+                entries = entries[-clamped:]
+            next_seq = self._next_seq - 1
+            total = len(self._entries)
+        return entries, next_seq, total
+
+    def clear(self) -> int:
+        with self._lock:
+            self._entries.clear()
+            return self._next_seq - 1
+
+    def install_stream_tee(self) -> None:
+        if self._installed_streams:
+            return
+        buf = self
+
+        class _TeeStream:
+            def __init__(self, wrapped: Any, default_level: str, default_source: str) -> None:
+                self._wrapped = wrapped
+                self._default_level = default_level
+                self._default_source = default_source
+                self._partial = ""
+                self._stream_lock = threading.Lock()
+
+            def write(self, data: str) -> int:
+                written = self._wrapped.write(data)
+                if getattr(buf._tls, "in_tee", False) or not isinstance(data, str) or not data:
+                    return written
+                buf._tls.in_tee = True
+                try:
+                    with self._stream_lock:
+                        combined = self._partial + data.replace("\r\n", "\n").replace("\r", "\n")
+                        lines = combined.split("\n")
+                        self._partial = lines.pop()
+                    for line in lines:
+                        if line.strip():
+                            buf.add(line, level=self._default_level, source=self._default_source)
+                finally:
+                    buf._tls.in_tee = False
+                return written
+
+            def flush(self) -> None:
+                if getattr(buf._tls, "in_tee", False):
+                    return self._wrapped.flush()
+                buf._tls.in_tee = True
+                try:
+                    with self._stream_lock:
+                        leftover = self._partial
+                        self._partial = ""
+                    if leftover.strip():
+                        buf.add(leftover, level=self._default_level, source=self._default_source)
+                finally:
+                    buf._tls.in_tee = False
+                return self._wrapped.flush()
+
+            def isatty(self) -> bool:
+                return bool(getattr(self._wrapped, "isatty", lambda: False)())
+
+            def fileno(self) -> int:
+                return self._wrapped.fileno()
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._wrapped, name)
+
+        if not getattr(sys.stdout, "_h3_tee_installed", False):
+            tee_out = _TeeStream(sys.stdout, "info", "server")
+            tee_out._h3_tee_installed = True
+            sys.stdout = tee_out
+        if not getattr(sys.stderr, "_h3_tee_installed", False):
+            tee_err = _TeeStream(sys.stderr, "error", "stderr")
+            tee_err._h3_tee_installed = True
+            sys.stderr = tee_err
+        self._installed_streams = True
 
 
 def _env_flag(name: str, default: bool) -> bool:
@@ -91,6 +235,9 @@ def _env_int(name: str, default: int, minimum: int = 1) -> int:
         return max(minimum, int(raw))
     except ValueError:
         return default
+
+
+LOG_BUFFER = LogBuffer(max_lines=_env_int("H3_LOG_BUFFER_LINES", 400, minimum=50))
 
 
 def _is_public_ip(ip_text: str) -> bool:
@@ -528,11 +675,13 @@ class VideoJobStore:
         output_dir_fn: Callable[[], str],
         max_queued: int | None = None,
         history_limit: int | None = None,
+        log_buffer: LogBuffer | None = None,
     ) -> None:
         self._generate_fn = generate_fn
         self._output_dir_fn = output_dir_fn
         self._max_queued = max_queued if max_queued is not None else _env_int("H3_MAX_QUEUED_JOBS", 16)
         self._history_limit = history_limit if history_limit is not None else _env_int("H3_JOB_HISTORY_LIMIT", 100)
+        self._log_buffer = log_buffer
         self._lock = threading.Lock()
         self._cv = threading.Condition(self._lock)
         self._jobs: dict[str, VideoJob] = {}
@@ -540,6 +689,10 @@ class VideoJobStore:
         self._active_job_id: str | None = None
         self._worker: threading.Thread | None = None
         self._load_persisted()
+
+    def _log(self, message: str, *, level: str = "info") -> None:
+        if self._log_buffer is not None:
+            self._log_buffer.add(message, level=level, source="agent")
 
     def _history_path(self) -> Path:
         return Path(self._output_dir_fn()).resolve() / "agent_jobs.json"
@@ -620,7 +773,12 @@ class VideoJobStore:
             pos = len(self._queue)
             self._ensure_worker_locked()
             self._cv.notify_all()
-            return job.to_dict(queue_position=pos)
+            payload = job.to_dict(queue_position=pos)
+        self._log(
+            f"queued {job.id} · mode={job.mode} · {job.size} · {job.duration:g}s · "
+            f"{job.steps} steps · lora={job.lora or 'default'} · pos={pos}"
+        )
+        return payload
 
     def _run_loop(self) -> None:
         while True:
@@ -640,6 +798,8 @@ class VideoJobStore:
                 self._persist_locked()
                 self._cv.notify_all()
 
+            run_started = time.monotonic()
+            self._log(f"started {job_id} · {job.size} · {job.duration:g}s · {job.steps} steps")
             try:
                 result = self._generate_fn(**kwargs)
                 if not isinstance(result, tuple) or len(result) < 2:
@@ -668,6 +828,7 @@ class VideoJobStore:
                     self._active_job_id = None
                     self._persist_locked()
                     self._cv.notify_all()
+                self._log(f"completed {job_id} in {time.monotonic() - run_started:.1f}s · file={filename}")
             except Exception as error:
                 with self._cv:
                     job.status = "failed"
@@ -679,6 +840,7 @@ class VideoJobStore:
                     self._active_job_id = None
                     self._persist_locked()
                     self._cv.notify_all()
+                self._log(f"failed {job_id} in {time.monotonic() - run_started:.1f}s · {type(error).__name__}: {error}", level="error")
             finally:
                 _cleanup_paths(temp_paths)
 
@@ -760,6 +922,7 @@ class VideoJobStore:
             self._cv.notify_all()
             payload = job.to_dict(base_url=base_url)
         _cleanup_paths(temp_paths)
+        self._log(f"cancelled {job_id}", level="warn")
         return "cancelled", payload
 
     def delete(self, job_id: str) -> tuple[str, dict[str, Any] | None]:
@@ -794,6 +957,7 @@ class VideoJobStore:
                 file_to_remove.unlink()
             except OSError:
                 pass
+        self._log(f"deleted {job_id}")
         return "deleted", {"id": job_id, "object": "video.deleted", "deleted": True}
 
     def resolve_video_file(self, job_id: str) -> tuple[str, Path | None]:
@@ -1269,16 +1433,54 @@ def register_agent_api(
     output_dir_fn: Callable[[], str],
     model_name_fn: Callable[[], str] = lambda: "minimax-h3",
     share_url_fn: Callable[[], str | None] | None = None,
+    log_buffer: LogBuffer | None = None,
 ) -> VideoJobStore:
-    """Register `/mcp` (Streamable HTTP MCP) and `/v1/*` (OpenAI-compatible Video API) on `app`."""
-    store = VideoJobStore(generate_fn=generate_fn, output_dir_fn=output_dir_fn)
+    """Register `/mcp` (Streamable HTTP MCP), `/v1/*` (OpenAI-compatible Video API), and `/logs` on `app`."""
+    active_logs = log_buffer if log_buffer is not None else LOG_BUFFER
+    tee_active = _env_flag("H3_LOG_CAPTURE", True) and log_buffer is None
+    if tee_active:
+        active_logs.install_stream_tee()
+    store = VideoJobStore(generate_fn=generate_fn, output_dir_fn=output_dir_fn, log_buffer=active_logs)
     tools = _mcp_tools(canvases, min_duration, max_duration)
 
     def _base_url(request: Request) -> str:
         return _public_base_url(request, share_url_fn=share_url_fn)
 
     if not os.environ.get("H3_API_KEY", "").strip():
-        print("[agent-api] H3_API_KEY is unset; /mcp and /v1/* are open without auth. Set H3_API_KEY on public hosts.", flush=True)
+        msg = "H3_API_KEY is unset; /mcp and /v1/* are open without auth. Set H3_API_KEY on public hosts."
+        if not tee_active:
+            active_logs.add(msg, level="warn", source="auth")
+        print(f"[auth] {msg}", flush=True)
+    else:
+        auth_msg = "Bearer auth enabled for /mcp and /v1/* via H3_API_KEY"
+        if not tee_active:
+            active_logs.add(auth_msg, level="info", source="auth")
+        print(f"[auth] {auth_msg}", flush=True)
+
+    reg_msg = "Agent API registered: POST /mcp · GET /v1/models · POST /v1/videos · GET /logs"
+    if not tee_active:
+        active_logs.add(reg_msg, level="info", source="agent")
+    print(f"[agent] {reg_msg}", flush=True)
+
+    # ------------------------------------------------------------------
+    # Live server logs endpoint (`GET /logs`) for the Studio UI
+    # ------------------------------------------------------------------
+    @app.get("/logs")
+    def get_logs(request: Request, since: int = 0, limit: int = 200):
+        if not _env_flag("H3_PUBLIC_LOGS", True):
+            err = _auth_error(request)
+            if err is not None:
+                return err
+        lines, next_since, buffered = active_logs.since(since_seq=max(0, int(since)), limit=limit)
+        status_payload = status_fn()
+        return {
+            "ready": bool(status_payload.get("ready")),
+            "status": status_payload.get("status", ""),
+            "queue": store.summary(),
+            "lines": lines,
+            "next_since": next_since,
+            "buffered": buffered,
+        }
 
     # ------------------------------------------------------------------
     # OpenAI-compatible Video API (`/v1/models`, `/v1/videos*`)

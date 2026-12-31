@@ -88,10 +88,13 @@
         display: flex;
         align-items: center;
         gap: 12px;
+        flex-shrink: 0;
+        min-width: 0;
       }
       .mark {
         width: 36px;
         height: 36px;
+        flex: none;
         display: grid;
         place-items: center;
         background: var(--accent);
@@ -103,12 +106,14 @@
       }
       h1 {
         font-size: 17px;
+        line-height: 1.25;
         margin: 0;
         letter-spacing: 0.3px;
       }
       .subtitle {
         color: var(--muted);
         font-size: 11px;
+        line-height: 1.3;
         letter-spacing: 1.4px;
       }
       .header-end,
@@ -119,12 +124,20 @@
         align-items: center;
         gap: 10px;
       }
+      .header-end {
+        flex-shrink: 0;
+      }
       .between {
         justify-content: space-between;
+      }
+      .between.wrap {
+        flex-wrap: wrap;
+        gap: 8px 12px;
       }
       .header-end > a {
         color: var(--muted);
         font-size: 12px;
+        white-space: nowrap;
       }
       #status-pill {
         display: flex;
@@ -132,10 +145,13 @@
         gap: 8px;
         color: var(--muted);
         font-size: 12px;
+        line-height: 1.2;
         border: 1px solid var(--edge);
+        background: #151919;
         border-radius: 30px;
         padding: 7px 12px;
         max-width: 380px;
+        font-variant-numeric: tabular-nums;
       }
       #status-text {
         white-space: nowrap;
@@ -148,6 +164,21 @@
         height: 7px;
         border-radius: 50%;
         background: var(--warn);
+      }
+      #status-pill:not(.ready):not(.error) #status-dot,
+      #status-pill.busy #status-dot {
+        animation: pulse-dot 1.4s ease-in-out infinite;
+      }
+      @keyframes pulse-dot {
+        0%,
+        100% {
+          opacity: 1;
+          transform: scale(1);
+        }
+        50% {
+          opacity: 0.4;
+          transform: scale(0.85);
+        }
       }
       #status-pill.ready #status-dot {
         background: var(--accent);
@@ -219,19 +250,23 @@
         margin: 0;
         font-size: 14px;
         font-weight: 650;
+        line-height: 1.3;
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
       }
       .step {
         display: inline-flex;
         justify-content: center;
         align-items: center;
+        flex: none;
         width: 22px;
         height: 22px;
         border: 1px solid #485347;
         border-radius: 7px;
         font-size: 10px;
-        margin-right: 8px;
+        font-variant-numeric: tabular-nums;
         color: var(--accent);
-        vertical-align: 1px;
       }
       .hint {
         color: var(--muted);
@@ -552,12 +587,30 @@
       }
       details.panel {
         padding: 0;
+        overflow: hidden;
       }
       summary {
-        padding: 18px 20px;
+        padding: 16px 20px;
         cursor: pointer;
         font-size: 14px;
         font-weight: 650;
+        list-style: none;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        user-select: none;
+      }
+      summary::-webkit-details-marker {
+        display: none;
+      }
+      summary .chev {
+        color: var(--muted);
+        font-size: 11px;
+        transition: transform 0.18s ease;
+      }
+      details[open] > summary .chev {
+        transform: rotate(180deg);
       }
       .settings-body {
         padding: 0 20px 20px;
@@ -566,6 +619,12 @@
         display: grid;
         grid-template-columns: 1fr 1fr;
         gap: 17px 16px;
+        align-items: start;
+      }
+      .settings-grid > div {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
       }
       .wide {
         grid-column: 1/-1;
@@ -573,6 +632,7 @@
       .slider-label {
         display: flex;
         justify-content: space-between;
+        align-items: center;
         gap: 10px;
         font-size: 12px;
         color: var(--muted);
@@ -583,10 +643,16 @@
       }
       .seed-row {
         display: flex;
-        gap: 6px;
+        gap: 8px;
+        align-items: stretch;
       }
       .seed-row input {
         min-width: 0;
+        min-height: 40px;
+      }
+      .seed-row .btn {
+        flex: none;
+        min-height: 40px;
       }
       .run-deck {
         position: sticky;
@@ -748,6 +814,167 @@
         gap: 8px;
         margin-top: 13px;
       }
+      .logs-panel {
+        margin-top: 14px;
+        border-radius: 12px;
+      }
+      .logs-panel > summary {
+        padding: 13px 15px;
+      }
+      .logs-head-left,
+      .logs-head-right {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+      }
+      .log-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 10px;
+        font-weight: 600;
+        letter-spacing: 0.7px;
+        padding: 2px 7px;
+        border-radius: 999px;
+        border: 1px solid var(--edge);
+        background: var(--inset);
+        color: var(--muted);
+        white-space: nowrap;
+      }
+      .log-pill .dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: var(--muted);
+      }
+      .log-pill.live {
+        border-color: #465c3b;
+        color: var(--accent);
+      }
+      .log-pill.live .dot {
+        background: var(--accent);
+        animation: pulse-dot 1.6s ease-in-out infinite;
+      }
+      .log-pill.error {
+        border-color: #714741;
+        color: var(--error);
+      }
+      .log-pill.error .dot {
+        background: var(--error);
+      }
+      .logs-body {
+        border-top: 1px solid var(--edge);
+        padding: 11px 15px 14px;
+      }
+      .log-toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 10px;
+      }
+      .log-filters {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        background: var(--inset);
+        border: 1px solid var(--edge);
+        border-radius: 8px;
+        padding: 2px;
+      }
+      .log-filters button {
+        border: 0;
+        background: transparent;
+        color: var(--muted);
+        font-size: 11px;
+        padding: 4px 8px;
+        border-radius: 6px;
+      }
+      .log-filters button[aria-pressed="true"] {
+        background: #2b3428;
+        color: var(--accent);
+      }
+      .log-tools {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+      .log-view {
+        background: #0d1111;
+        border: 1px solid #262e2e;
+        border-radius: 9px;
+        padding: 8px 10px;
+        min-height: 150px;
+        max-height: 290px;
+        overflow: auto;
+        font:
+          11.5px/1.55 ui-monospace,
+          "Cascadia Code",
+          "JetBrains Mono",
+          Consolas,
+          monospace;
+        font-variant-numeric: tabular-nums;
+      }
+      .log-line {
+        display: grid;
+        grid-template-columns: 62px 58px minmax(0, 1fr);
+        gap: 8px;
+        padding: 2px 4px;
+        border-radius: 4px;
+        align-items: baseline;
+      }
+      .log-line:hover {
+        background: #171d1d;
+      }
+      .log-ts {
+        color: #6d7d74;
+        font-size: 10.5px;
+        white-space: nowrap;
+      }
+      .log-src {
+        color: #93a799;
+        background: #182020;
+        border: 1px solid #2a3434;
+        border-radius: 4px;
+        padding: 0 4px;
+        font-size: 10px;
+        text-align: center;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .log-msg {
+        color: #c2d0c4;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      .log-line.warn .log-msg {
+        color: var(--warn);
+      }
+      .log-line.warn .log-src {
+        color: var(--warn);
+        border-color: #665036;
+      }
+      .log-line.error .log-msg {
+        color: var(--error);
+      }
+      .log-line.error .log-src {
+        color: var(--error);
+        border-color: #6b3f3c;
+      }
+      .log-empty {
+        color: #748279;
+        padding: 22px 8px;
+        text-align: center;
+      }
+      .transport-meta {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
       #refined-bar {
         border: 1px solid var(--edge);
         border-radius: 12px;
@@ -908,6 +1135,16 @@
         .intro .tag {
           display: none;
         }
+        #jump-logs {
+          display: none;
+        }
+        .log-line {
+          grid-template-columns: 56px 50px minmax(0, 1fr);
+          gap: 6px;
+        }
+        .log-view {
+          font-size: 11px;
+        }
       }
       @media (max-width: 380px) {
         .settings-grid {
@@ -967,6 +1204,9 @@
           rel="noopener"
           >Model docs ↗</a
         >
+        <button class="btn small ghost" id="jump-logs" type="button">
+          Logs
+        </button>
         <div id="status-pill" role="status">
           <span id="status-dot"></span
           ><span id="status-text">Connecting to service</span>
@@ -1174,7 +1414,7 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
               ><select id="lora" disabled>
                 <option>Loading model options…</option>
               </select>
-              <div class="between" style="margin-top: 8px">
+              <div class="between wrap" style="margin-top: 8px">
                 <span id="lora-hint" class="hint" style="margin: 0"
                   >Your acceleration LoRA sets the recommended sampling
                   steps.</span
@@ -1211,7 +1451,10 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
               </p>
             </section>
             <details class="panel" open>
-              <summary>Shot settings</summary>
+              <summary>
+                <span>Shot settings</span>
+                <span class="chev" aria-hidden="true">▾</span>
+              </summary>
               <div class="settings-body">
                 <div class="settings-grid">
                   <div class="wide">
@@ -1307,9 +1550,12 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
             </div>
           </div>
           <div class="transport" aria-live="polite" aria-atomic="false">
-            <div class="between">
-              <span id="job-state">Ready to create</span
-              ><span id="elapsed"></span>
+            <div class="between wrap">
+              <span id="job-state">Ready to create</span>
+              <div class="transport-meta">
+                <span class="tag" id="queue-badge">QUEUE 0</span>
+                <span id="elapsed"></span>
+              </div>
             </div>
             <div
               id="bar-track"
@@ -1347,6 +1593,41 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
             </div>
             <p id="refined"></p>
           </div>
+          <details class="panel logs-panel" id="logs-panel" open>
+            <summary>
+              <span class="logs-head-left">
+                <span>Live logs</span>
+                <span class="log-pill" id="log-live-pill">
+                  <span class="dot" aria-hidden="true"></span>
+                  <span id="log-live-text">CONNECTING</span>
+                </span>
+              </span>
+              <span class="logs-head-right">
+                <span class="tag" id="log-count">0 lines</span>
+                <span class="chev" aria-hidden="true">▾</span>
+              </span>
+            </summary>
+            <div class="logs-body">
+              <div class="log-toolbar">
+                <div class="log-filters" role="group" aria-label="Filter log level">
+                  <button type="button" data-log-filter="all" aria-pressed="true">All</button>
+                  <button type="button" data-log-filter="info" aria-pressed="false">Info</button>
+                  <button type="button" data-log-filter="warn" aria-pressed="false">Warn</button>
+                  <button type="button" data-log-filter="error" aria-pressed="false">Error</button>
+                </div>
+                <div class="log-tools">
+                  <label class="check" style="margin-right: 4px">
+                    <input type="checkbox" id="log-autoscroll" checked />Auto-scroll
+                  </label>
+                  <button class="btn small ghost" id="log-copy" type="button">Copy</button>
+                  <button class="btn small ghost" id="log-clear" type="button">Clear</button>
+                </div>
+              </div>
+              <div class="log-view" id="log-view" role="log" aria-label="Real-time server and UI logs">
+                <div class="log-empty">Waiting for server logs…</div>
+              </div>
+            </div>
+          </details>
           <p class="stage-note">
             Prompts and media are processed by the configured conditioner. Media
             selections stay in this page; other settings are saved in this
@@ -1410,6 +1691,11 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
         lastMetadata: null,
         timer: null,
         statusTimer: null,
+        logTimer: null,
+        logSince: 0,
+        logEntries: [],
+        logFilter: "all",
+        logSupported: true,
         toastTimer: null,
         configLoading: null,
         settingsRestored: false,
@@ -1795,6 +2081,115 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
         })();
         return state.connecting;
       }
+      function appendLocalLog(message, level = "info", source = "ui") {
+        state.logEntries.push({
+          seq: -1,
+          ts: new Date().toISOString(),
+          level,
+          source,
+          message: String(message),
+        });
+        if (state.logEntries.length > 400)
+          state.logEntries.splice(0, state.logEntries.length - 400);
+        renderLogs();
+      }
+      function formatLogTime(iso) {
+        const d = new Date(iso);
+        if (Number.isNaN(d.getTime())) return "--:--:--";
+        return d.toLocaleTimeString([], {
+          hour12: false,
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+        });
+      }
+      function setLogPill(text, cls = "") {
+        $("log-live-text").textContent = text;
+        $("log-live-pill").className = "log-pill" + (cls ? " " + cls : "");
+      }
+      function renderLogs() {
+        const view = $("log-view");
+        if (!view) return;
+        const stickToBottom =
+          $("log-autoscroll").checked &&
+          view.scrollHeight - view.scrollTop - view.clientHeight < 48;
+        const filtered =
+          state.logFilter === "all"
+            ? state.logEntries
+            : state.logEntries.filter((e) => e.level === state.logFilter);
+        $("log-count").textContent =
+          `${filtered.length} ${filtered.length === 1 ? "line" : "lines"}`;
+        view.replaceChildren();
+        if (!filtered.length) {
+          view.append(
+            make(
+              "div",
+              "log-empty",
+              state.logEntries.length
+                ? `No ${state.logFilter} log entries yet.`
+                : state.logSupported
+                  ? "Waiting for server logs…"
+                  : "Server /logs endpoint unavailable on this backend.",
+            ),
+          );
+          return;
+        }
+        const frag = document.createDocumentFragment();
+        for (const entry of filtered) {
+          const level = ["warn", "error"].includes(entry.level)
+            ? entry.level
+            : "info";
+          const row = make("div", `log-line ${level}`);
+          const ts = make("span", "log-ts", formatLogTime(entry.ts));
+          ts.title = entry.ts;
+          const src = make("span", "log-src", entry.source || "server");
+          const msg = make("span", "log-msg", entry.message || "");
+          row.append(ts, src, msg);
+          frag.append(row);
+        }
+        view.append(frag);
+        if (stickToBottom || ($("log-autoscroll").checked && state.logEntries.length <= 3))
+          view.scrollTop = view.scrollHeight;
+      }
+      async function pollLogs() {
+        clearTimeout(state.logTimer);
+        if (!state.logSupported) return;
+        try {
+          const response = await fetch(
+            `/logs?since=${encodeURIComponent(state.logSince)}&limit=200`,
+            { cache: "no-store", signal: AbortSignal.timeout(10000) },
+          );
+          if (response.status === 404 || response.status === 401) {
+            state.logSupported = false;
+            setLogPill(response.status === 401 ? "AUTH REQ" : "UNAVAILABLE");
+            renderLogs();
+            return;
+          }
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const payload = await response.json();
+          if (payload.queue && $("queue-badge")) {
+            const q = Number(payload.queue.queued || 0);
+            const active = payload.queue.active_job_id ? " · ACTIVE" : "";
+            $("queue-badge").textContent = `QUEUE ${q}${active}`;
+          }
+          if (Array.isArray(payload.lines) && payload.lines.length) {
+            for (const entry of payload.lines) state.logEntries.push(entry);
+            if (state.logEntries.length > 400)
+              state.logEntries.splice(0, state.logEntries.length - 400);
+            renderLogs();
+          }
+          if (Number.isFinite(Number(payload.next_since)))
+            state.logSince = Number(payload.next_since);
+          setLogPill(state.busy || !state.ready ? "LIVE" : "READY", "live");
+        } catch {
+          setLogPill("OFFLINE", "error");
+        } finally {
+          state.logTimer = setTimeout(
+            pollLogs,
+            state.busy || !state.ready ? 1500 : 4000,
+          );
+        }
+      }
       async function pollStatus() {
         clearTimeout(state.statusTimer);
         try {
@@ -1811,6 +2206,7 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
             "error",
             !state.ready && /failed|error/i.test(status),
           );
+          $("status-pill").classList.toggle("busy", state.busy);
           if (becameReady && !state.busy) {
             await loadConfig();
             if (!state.client) connectClient().catch(() => {});
@@ -1832,8 +2228,47 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
       $("retry").addEventListener("click", async () => {
         $("retry").disabled = true;
         notice("");
-        await Promise.allSettled([loadConfig(), connectClient(), pollStatus()]);
+        state.logSupported = true;
+        await Promise.allSettled([loadConfig(), connectClient(), pollStatus(), pollLogs()]);
         $("retry").disabled = false;
+      });
+      $("jump-logs")?.addEventListener("click", () => {
+        const panel = $("logs-panel");
+        panel.open = true;
+        panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      });
+      for (const btn of document.querySelectorAll("[data-log-filter]")) {
+        btn.addEventListener("click", () => {
+          state.logFilter = btn.dataset.logFilter;
+          for (const other of document.querySelectorAll("[data-log-filter]"))
+            other.setAttribute("aria-pressed", String(other === btn));
+          renderLogs();
+        });
+      }
+      $("log-view")?.addEventListener("scroll", () => {
+        const view = $("log-view");
+        const atBottom = view.scrollHeight - view.scrollTop - view.clientHeight < 48;
+        if (!atBottom && $("log-autoscroll").checked)
+          $("log-autoscroll").checked = false;
+      });
+      $("log-autoscroll")?.addEventListener("change", () => {
+        if ($("log-autoscroll").checked)
+          $("log-view").scrollTop = $("log-view").scrollHeight;
+      });
+      $("log-clear")?.addEventListener("click", () => {
+        state.logEntries = [];
+        renderLogs();
+      });
+      $("log-copy")?.addEventListener("click", async () => {
+        const text = state.logEntries
+          .map((e) => `[${e.ts}] [${e.level.toUpperCase()}] [${e.source}] ${e.message}`)
+          .join("\n");
+        try {
+          await navigator.clipboard.writeText(text);
+          toast(text ? "Logs copied to clipboard." : "No logs to copy yet.");
+        } catch {
+          toast("Could not access clipboard.");
+        }
       });
 
       function setMode(mode, remember = true) {
@@ -2593,6 +3028,11 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
           "Uploading media and submitting your request…";
         setJob("Submitting");
         setBar(null);
+        $("status-pill").classList.add("busy");
+        appendLocalLog(
+          `Submitting ${request.saved.mode} · ${request.saved.canvas} · ${request.saved.duration}s · ${request.saved.steps} steps · lora=${request.saved.lora}`,
+        );
+        pollLogs();
         const started = Date.now();
         state.timer = setInterval(
           () =>
@@ -2674,6 +3114,9 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
           }
           setJob("Generation complete", "done");
           setBar(100);
+          appendLocalLog(
+            `Generation complete in ${Math.floor((Date.now() - started) / 1000)}s`,
+          );
           if (matchMedia("(max-width:780px)").matches)
             $("stage").scrollIntoView({ behavior: "smooth", block: "start" });
         } catch (e) {
@@ -2685,13 +3128,19 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
           $("report").textContent = state.cancelRequested
             ? "Stopped waiting for this request. A running GPU task may continue until it finishes."
             : errorText(e);
+          appendLocalLog(
+            state.cancelRequested ? "Cancelled waiting for request" : `Generation failed: ${errorText(e)}`,
+            state.cancelRequested ? "warn" : "error",
+          );
           if (!state.cancelRequested) notice(errorText(e));
         } finally {
           clearInterval(state.timer);
           state.busy = false;
           state.submission = null;
           state.cancelRequested = false;
+          $("status-pill").classList.remove("busy");
           refreshRunState();
+          pollLogs();
         }
       }
       $("run").onclick = generate;
@@ -2753,11 +3202,12 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
         for (const type of Object.keys(MEDIA))
           state[type].forEach(releaseMedia);
         clearTimeout(state.statusTimer);
+        clearTimeout(state.logTimer);
       });
       updateSliders();
       renderMedia();
       refreshRunState();
-      await Promise.allSettled([loadConfig(), connectClient(), pollStatus()]);
+      await Promise.allSettled([loadConfig(), connectClient(), pollStatus(), pollLogs()]);
     </script>
   </body>
 </html>

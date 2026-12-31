@@ -143,6 +143,9 @@ On Hugging Face Spaces, `app.py` detects ZeroGPU via `h3_compat` and applies `@s
 | `H3_JOB_HISTORY_LIMIT` | `100` | Maximum job metadata records persisted in `OUTPUT_DIR/agent_jobs.json` |
 | `H3_ALLOW_REMOTE_MEDIA_URLS` | `1` | Set `0` to disallow fetching external `http(s)` keyframe/reference URLs |
 | `H3_ALLOW_PRIVATE_MEDIA_URLS` | `0` | Keep `0` on public hosts (SSRF protection blocks private/loopback/link-local IPs) |
+| `H3_PUBLIC_LOGS` | `1` | Set `0` to require `H3_API_KEY` Bearer auth on `GET /logs` |
+| `H3_LOG_CAPTURE` | `1` | Set `0` to disable teeing `stdout`/`stderr` into the live log ring buffer |
+| `H3_LOG_BUFFER_LINES` | `400` | Maximum recent log lines retained in memory for `GET /logs` |
 
 ## Agent Access: MCP & OpenAI-Compatible API
 

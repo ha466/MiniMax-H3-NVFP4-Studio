@@ -42,6 +42,7 @@ def make_test_app(tmp_path: Path, monkeypatch, generate_fn=None, max_queued: int
         return types.SimpleNamespace(path=str(target)), f"dummy ok ({kwargs['canvas']})", "refined prompt"
 
     app = FastAPI()
+    log_buf = api.LogBuffer(max_lines=100)
     store = api.register_agent_api(
         app,
         generate_fn=generate_fn or default_generate,
@@ -66,6 +67,7 @@ def make_test_app(tmp_path: Path, monkeypatch, generate_fn=None, max_queued: int
         max_duration=14,
         output_dir_fn=lambda: str(out_dir),
         model_name_fn=lambda: "minimax-h3-nvfp4",
+        log_buffer=log_buf,
     )
     return TestClient(app), store, out_dir, calls
 
@@ -464,4 +466,53 @@ def test_public_base_url_handles_proxies_and_gradio_share(monkeypatch):
     # Explicit H3_PUBLIC_BASE_URL wins over everything
     monkeypatch.setenv("H3_PUBLIC_BASE_URL", "https://override.example.com/")
     assert api._public_base_url(req_xf, share_url_fn=share) == "https://override.example.com"
+
+
+def test_log_buffer_redaction_and_live_logs_endpoint(tmp_path, monkeypatch):
+    monkeypatch.setenv("H3_API_KEY", "my-super-api-secret")
+    monkeypatch.setenv("HF_TOKEN", "hf_testtokenvalue1234567890")
+    monkeypatch.setenv("H3_PUBLIC_LOGS", "1")
+    buf = api.LogBuffer(max_lines=60)
+    e1 = buf.add("\x1b[32m[gen]\x1b[0m conditioning ok Bearer my-super-api-secret hf_testtokenvalue1234567890")
+    assert e1["source"] == "gen"
+    assert e1["level"] == "info"
+    assert "\x1b" not in e1["message"]
+    assert "my-super-api-secret" not in e1["message"]
+    assert "hf_testtokenvalue1234567890" not in e1["message"]
+    assert "[REDACTED]" in e1["message"]
+
+    e2 = buf.add("[auth] H3_API_KEY is unset; open without auth")
+    assert e2["level"] == "warn"
+    e3 = buf.add("[gen] RuntimeError: boom")
+    assert e3["level"] == "error"
+
+    lines, next_seq, total = buf.since(since_seq=e1["seq"])
+    assert [l["seq"] for l in lines] == [e2["seq"], e3["seq"]]
+    assert next_seq == e3["seq"]
+    assert total == 3
+
+    client, _store, _out_dir, _calls = make_test_app(tmp_path, monkeypatch)
+    initial = client.get("/logs?since=0")
+    assert initial.status_code == 200
+    body = initial.json()
+    assert body["ready"] is True
+    assert body["queue"]["queued"] == 0
+    cursor = body["next_since"]
+
+    job_id = client.post(
+        "/v1/videos",
+        headers={"Authorization": "Bearer my-super-api-secret"},
+        json={"prompt": "Sunrise over misty hills"},
+    ).json()["id"]
+    wait_until_terminal(client, job_id, headers={"Authorization": "Bearer my-super-api-secret"})
+
+    delta = client.get(f"/logs?since={cursor}").json()["lines"]
+    joined = "\n".join(line["message"] for line in delta)
+    assert f"queued {job_id}" in joined
+    assert f"started {job_id}" in joined
+    assert f"completed {job_id}" in joined
+
+    monkeypatch.setenv("H3_PUBLIC_LOGS", "0")
+    assert client.get("/logs").status_code == 401
+    assert client.get("/logs", headers={"Authorization": "Bearer my-super-api-secret"}).status_code == 200
 
