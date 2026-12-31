@@ -10,6 +10,7 @@ import sys
 
 PROFILE_CHOICES = ("auto", "kaggle_t4x2", "colab_l4", "colab_a100_40", "colab_a100_80", "colab_g4")
 CONDITIONER_CHOICES = ("auto", "local", "remote")
+QUANT_CHOICES = ("auto", "nvfp4", "fp8", "q4", "q8")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -24,7 +25,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--include-ref2va",
         action="store_true",
-        help="Also download `minimax_h3_ref2va_pruned_nvfp4.safetensors` during prefetch/startup.",
+        help="Also download the Ref2VA DiT checkpoint matching the selected precision during prefetch/startup.",
+    )
+    parser.add_argument(
+        "--quant",
+        choices=QUANT_CHOICES,
+        default=os.environ.get("H3_QUANT", "auto"),
+        help="DiT quantization: auto (>=70 GiB single GPU -> fp8/Q8, else nvfp4/Q4), nvfp4/q4, or fp8/q8.",
     )
     parser.add_argument(
         "--profile",
@@ -77,6 +84,7 @@ def _configure_env(args: argparse.Namespace) -> None:
     os.environ.setdefault("H3_ENGINE", "nvfp4")
     os.environ["H3_PROFILE"] = args.profile
     os.environ["H3_CONDITIONER_MODE"] = args.conditioner
+    os.environ["H3_QUANT"] = args.quant
     if args.include_ref2va:
         os.environ["H3_PRELOAD_REF2VA"] = "1"
     if args.share is not None:
@@ -85,7 +93,7 @@ def _configure_env(args: argparse.Namespace) -> None:
         os.environ["H3_PREFETCH"] = "1"
 
 
-def _prefetch_weights(include_text_encoder: bool, include_ref2va: bool) -> None:
+def _prefetch_weights(profile, include_text_encoder: bool, include_ref2va: bool) -> None:
     import h3_runtime
 
     model_repo = os.environ.get("H3_MODEL_REPO", h3_runtime.DEFAULT_CONFIG_REPO)
@@ -94,20 +102,23 @@ def _prefetch_weights(include_text_encoder: bool, include_ref2va: bool) -> None:
     cfg_dir = h3_runtime.ensure_config_snapshot(model_repo, include_text_encoder=include_text_encoder)
     print(f"[launch] config snapshot: {cfg_dir}", flush=True)
 
-    files = [
-        "minimax_h3_fl2va_pruned_nvfp4.safetensors",
-        "vae/minimax_h3_video_vae_fp16.safetensors",
-        "vae/minimax_h3_audio_vae_fp32.safetensors",
+    dit_repo, dit_file, dit_quant = h3_runtime.resolve_dit_source(profile, "basic", nvfp4_repo=nvfp4_repo)
+    print(f"[launch] DiT precision: {dit_quant.upper()} ({dit_repo}/{dit_file})", flush=True)
+    targets = [
+        (dit_repo, dit_file),
+        (nvfp4_repo, "vae/minimax_h3_video_vae_fp16.safetensors"),
+        (nvfp4_repo, "vae/minimax_h3_audio_vae_fp32.safetensors"),
     ]
     if include_text_encoder:
-        files.append("text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors")
+        targets.append((nvfp4_repo, "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"))
     if include_ref2va:
-        files.append("minimax_h3_ref2va_pruned_nvfp4.safetensors")
+        ref_repo, ref_file, _ = h3_runtime.resolve_dit_source(profile, "reference", nvfp4_repo=nvfp4_repo)
+        targets.append((ref_repo, ref_file))
 
-    for fname in files:
-        local = h3_runtime.resolve_nvfp4_file(nvfp4_repo, fname)
+    for repo_id, fname in targets:
+        local = h3_runtime.resolve_nvfp4_file(repo_id, fname)
         size_gb = os.path.getsize(local) / 1e9 if os.path.isfile(local) else 0.0
-        print(f"[launch] ready: {fname} ({size_gb:.2f} GB) -> {local}", flush=True)
+        print(f"[launch] ready: {repo_id}/{fname} ({size_gb:.2f} GB) -> {local}", flush=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -126,6 +137,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.prefetch_only:
         _prefetch_weights(
+            profile,
             include_text_encoder=(args.conditioner != "remote"),
             include_ref2va=args.include_ref2va,
         )

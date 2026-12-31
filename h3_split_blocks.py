@@ -476,7 +476,27 @@ class H3NVFP4Pipeline:
             raise RuntimeError("StageSwapManager is required for staged decode")
         video_vae, audio_vae = self.manager.acquire_vaes_for_decode()
         try:
+            profile = getattr(self.manager, "profile", None)
+            per_gpu_vram = (
+                profile.total_vram_gib / max(1, len(profile.devices))
+                if profile is not None and profile.total_vram_gib > 0
+                else 999.0
+            )
+            low_vram = per_gpu_vram <= 26.0
             v_dev = _module_device(video_vae, fallback=latents.device)
+            a_dev_target = _module_device(audio_vae, fallback=audio_latents.device)
+
+            if low_vram and v_dev.type == "cuda":
+                # Keep only the active Video VAE decoder on GPU 0 during video decode.
+                if hasattr(audio_vae, "to"):
+                    audio_vae.to("cpu")
+                for unused_attr in ("encoder", "quant_conv"):
+                    sub = getattr(video_vae, unused_attr, None)
+                    if sub is not None and hasattr(sub, "to"):
+                        sub.to("cpu")
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
             pixel_mean = getattr(active_pipe, "pixel_mean", (0.485, 0.456, 0.406))
             pixel_std = getattr(active_pipe, "pixel_std", (0.229, 0.224, 0.225))
             video_processor = getattr(active_pipe, "video_processor", None)
@@ -489,6 +509,14 @@ class H3NVFP4Pipeline:
                 output_type=output_type,
                 device=v_dev,
             )
+
+            if low_vram and v_dev.type == "cuda":
+                if hasattr(video_vae, "to"):
+                    video_vae.to("cpu")
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                if hasattr(audio_vae, "to"):
+                    audio_vae.to(a_dev_target)
 
             a_dev = _module_device(audio_vae, fallback=audio_latents.device)
             a_cfg = getattr(audio_vae, "config", None)
@@ -555,11 +583,15 @@ class H3NVFP4Pipeline:
                     video_vae, _ = self.manager.acquire_vaes_for_encode(need_audio=False)
                     placement_seconds += _sync_cuda() - t_place
                     enc_pipe = self._build_stage_pipe(MiniMaxH3AutoKeyframeVaeEncoderStep(), vae=video_vae)
+                    enc_state = None
                     try:
                         enc_state = enc_pipe(image=image, last_image=last_image, keyframes=keyframes)
                         condition_latents = enc_state.get("condition_latents")
                     finally:
                         enc_pipe.update_components(vae=None)
+                        enc_state = None
+                        enc_pipe = None
+                        video_vae = None
                         t_rel = _sync_cuda()
                         self.manager.release_vaes_for_encode()
                         placement_seconds += _sync_cuda() - t_rel
@@ -601,12 +633,17 @@ class H3NVFP4Pipeline:
                     vae=video_vae,
                     audio_vae=_audio_vae_or_config_stub(audio_vae),
                 )
+                enc_state = None
                 try:
                     enc_state = enc_pipe(normalized_references=normalized_refs)
                     condition_latents = enc_state.get("condition_latents")
                     audio_condition_latents = enc_state.get("audio_condition_latents")
                 finally:
                     enc_pipe.update_components(vae=None, audio_vae=None)
+                    enc_state = None
+                    enc_pipe = None
+                    video_vae = None
+                    audio_vae = None
                     t_rel = _sync_cuda()
                     self.manager.release_vaes_for_encode()
                     placement_seconds += _sync_cuda() - t_rel
@@ -645,6 +682,7 @@ class H3NVFP4Pipeline:
                 **{dit_key: dit},
             )
             hook_handles = _install_dit_step_hooks(dit, steps, resolved_lora)
+            d_state = None
             try:
                 with _resolve_sampling_ctx(sampling_ctx, denoise_pipe, generator):
                     d_state = denoise_pipe(**denoise_kwargs)
@@ -655,6 +693,11 @@ class H3NVFP4Pipeline:
                 for handle in hook_handles:
                     handle.remove()
                 denoise_pipe.update_components(**{dit_key: None, "scheduler": None, "audio_scheduler": None})
+                # Drop local refs before `release_dit()` so GC + `empty_cache()` actually free GPU VRAM
+                # before the Video VAE decode allocates on cuda:0 (fixes Kaggle 2xT4 decode OOM).
+                d_state = None
+                denoise_pipe = None
+                dit = None
                 t_rel = _sync_cuda()
                 self.manager.release_dit()
                 placement_seconds += _sync_cuda() - t_rel

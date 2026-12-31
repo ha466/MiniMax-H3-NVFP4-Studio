@@ -34,8 +34,10 @@ Replaces the unquantized 77.3 GB BF16 DiT + 66.7 GB Qwen3-VL stack from `MiniMax
 
 | Component | File | Disk Size | Precision & Notes |
 |---|---|---:|---|
-| FL2VA / T2VA DiT | `minimax_h3_fl2va_pruned_nvfp4.safetensors` | 12.53 GB | 4-bit NVFP4 blocks (`blocks.0..49`), BF16/FP16 `token_refiner`, FP32 projections/AdaLN curves |
-| Ref2VA DiT *(lazy)* | `minimax_h3_ref2va_pruned_nvfp4.safetensors` | 12.53 GB | Downloaded on demand on first `mode="reference"` request (or `H3_PRELOAD_REF2VA=1`) |
+| FL2VA / T2VA DiT *(Q8 auto ≥70 GiB)* | `Comfy-Org/MiniMax-H3` · `diffusion_models/minimax_h3_fl2va_pruned_fp8_scaled.safetensors` | 21.0 GB | 8-bit `float8_e4m3fn` scaled DiT auto-selected on high-VRAM single GPUs (e.g. A100 80 GB, RTX PRO 6000 95 GB) |
+| Ref2VA DiT *(Q8 auto ≥70 GiB, lazy)* | `Comfy-Org/MiniMax-H3` · `diffusion_models/minimax_h3_ref2va_pruned_fp8_scaled.safetensors` | 21.0 GB | Downloaded on demand on first `mode="reference"` request (or `H3_PRELOAD_REF2VA=1`) |
+| FL2VA / T2VA DiT *(Q4 <70 GiB)* | `minimax_h3_fl2va_pruned_nvfp4.safetensors` | 12.53 GB | 4-bit NVFP4 blocks (`blocks.0..49`), BF16/FP16 `token_refiner`, FP32 projections/AdaLN curves |
+| Ref2VA DiT *(Q4 <70 GiB, lazy)* | `minimax_h3_ref2va_pruned_nvfp4.safetensors` | 12.53 GB | Downloaded on demand on first `mode="reference"` request (or `H3_PRELOAD_REF2VA=1`) |
 | Local Qwen3-VL 32B | `text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` | 15.69 GB | 50-layer truncated NVFP4-AWQ + INT8 `embed_tokens` + BF16/FP16 vision tower |
 | Video VAE | `vae/minimax_h3_video_vae_fp16.safetensors` | 5.21 GB | FP32 `encoder` + `quant_conv` + ViT `norm1/2`, FP16 `decoder` ViT with tiling & CPU chunk streaming |
 | Audio VAE | `vae/minimax_h3_audio_vae_fp32.safetensors` | 0.61 GB | Weight-norm-folded **strict `float32`** (prevents BF16/FP16 volume collapse) |
@@ -131,6 +133,9 @@ On Hugging Face Spaces, `app.py` detects ZeroGPU via `h3_compat` and applies `@s
 |---|---|---|
 | `H3_ENGINE` | `nvfp4` | `nvfp4` (4-bit staged) or `bf16` (legacy unquantized) |
 | `H3_NVFP4_REPO` | `lilcheaty/MiniMax-H3-NVFP4` | 4-bit DiT, AWQ Qwen3-VL, and compact VAE repository |
+| `H3_QUANT` | `auto` | `auto` (≥70 GiB single GPU → `fp8`/Q8, else `nvfp4`/Q4), `nvfp4`/`q4`, or `fp8`/`q8` |
+| `H3_FP8_REPO` | `Comfy-Org/MiniMax-H3` | Source repository for `pruned_fp8_scaled` 8-bit DiT checkpoints |
+| `H3_FP8_MIN_VRAM_GIB` | `70.0` | Primary-GPU VRAM threshold (GiB) for auto-selecting 8-bit FP8 |
 | `H3_MODEL_REPO` | `MiniMaxAI/MiniMax-H3` | Config/tokenizer snapshot source (`<15 MB` in `nvfp4` mode) |
 | `H3_PROFILE` | `auto` | `auto`, `kaggle_t4x2`, `colab_l4`, `colab_a100_40`, `colab_a100_80`, `colab_g4`, `cpu` |
 | `H3_CONDITIONER_MODE` | `auto` | `auto` / `local` (Qwen3-VL NVFP4-AWQ) or `remote` (`H3_CONDITIONER` Space) |

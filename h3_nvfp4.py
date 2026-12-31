@@ -1047,10 +1047,12 @@ def _infer_checkpoint_spec(handle: Any, keys: set[str]) -> dict[str, Any]:
     aud_shape = handle.get_slice("audio_patch_proj.weight").get_shape()
     head_dim = int(handle.get_slice("blocks.0.attn.q_norm.weight").get_shape()[0])
 
+    # Packed 4-bit NVFP4 stores two nibbles per byte and always carries `weight_scale_2`;
+    # 8-bit FP8 (`weight_scale` only) and dense BF16 store logical width directly.
     out_proj_shape = handle.get_slice("blocks.0.attn.out_proj.weight").get_shape()
-    inner_dim = int(out_proj_shape[1]) * (2 if "blocks.0.attn.out_proj.weight_scale" in keys else 1)
+    inner_dim = int(out_proj_shape[1]) * (2 if "blocks.0.attn.out_proj.weight_scale_2" in keys else 1)
     fc2_shape = handle.get_slice("blocks.0.mlp.fc2.weight").get_shape()
-    ffn_dim = int(fc2_shape[1]) * (2 if "blocks.0.mlp.fc2.weight_scale" in keys else 1)
+    ffn_dim = int(fc2_shape[1]) * (2 if "blocks.0.mlp.fc2.weight_scale_2" in keys else 1)
 
     rope_freq_dim = int(handle.get_slice("rope.inv_freq").get_shape()[0]) if "rope.inv_freq" in keys else 16
     adaln_in_dim = int(handle.get_slice("adaln_t_table").get_shape()[1]) if "adaln_t_table" in keys else 8

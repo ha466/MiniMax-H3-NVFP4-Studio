@@ -15,6 +15,18 @@ from h3_compat import env_bool as _env_bool, host_ram_gib
 
 DEFAULT_CONFIG_REPO = "MiniMaxAI/MiniMax-H3"
 DEFAULT_NVFP4_REPO = "lilcheaty/MiniMax-H3-NVFP4"
+DEFAULT_FP8_REPO = "Comfy-Org/MiniMax-H3"
+DEFAULT_FP8_MIN_VRAM_GIB = 70.0
+_QUANT_ALIASES = {
+    "auto": "auto",
+    "nvfp4": "nvfp4",
+    "q4": "nvfp4",
+    "fp4": "nvfp4",
+    "4bit": "nvfp4",
+    "fp8": "fp8",
+    "q8": "fp8",
+    "8bit": "fp8",
+}
 
 _CONFIG_CORE_PATTERNS = (
     "model_index.json",
@@ -69,6 +81,7 @@ class HardwareProfile:
     host_ram_gib: float = 0.0
     total_vram_gib: float = 0.0
     sm_capability: tuple[int, int] = (0, 0)
+    dit_quant: str = "nvfp4"
 
 
 def _env_int(name: str) -> int | None:
@@ -150,6 +163,55 @@ def select_attention_backend(target: HardwareProfile | tuple[int, int] | None) -
     return "_native_efficient" if target < (8, 0) else "_native_cudnn"
 
 
+def resolve_dit_quant(vram_gib: float, quant_override: str | None = None) -> str:
+    """Choose `fp8` (8-bit, 21 GB) on high-VRAM single GPUs (>= 70 GiB) or `nvfp4` (4-bit, 12.5 GB) otherwise."""
+    raw = (quant_override if quant_override is not None else os.environ.get("H3_QUANT", "auto")).strip().lower()
+    mode = _QUANT_ALIASES.get(raw)
+    if mode is None:
+        raise ValueError(f"Unsupported H3_QUANT={raw!r}. Choose one of: auto, nvfp4 (q4), fp8 (q8).")
+    if mode != "auto":
+        return mode
+    threshold_raw = os.environ.get("H3_FP8_MIN_VRAM_GIB", "").strip()
+    try:
+        threshold = float(threshold_raw) if threshold_raw else DEFAULT_FP8_MIN_VRAM_GIB
+    except ValueError:
+        threshold = DEFAULT_FP8_MIN_VRAM_GIB
+    return "fp8" if float(vram_gib) >= threshold else "nvfp4"
+
+
+def resolve_dit_source(
+    profile: HardwareProfile,
+    mode_name: str = "basic",
+    *,
+    quant_override: str | None = None,
+    nvfp4_repo: str | None = None,
+    fp8_repo: str | None = None,
+) -> tuple[str, str, str]:
+    """Return `(repo_id, filename, quant_label)` for the selected DiT precision and workflow mode."""
+    quant = (
+        resolve_dit_quant(profile.total_vram_gib / max(1, len(profile.devices)), quant_override)
+        if quant_override is not None
+        else (getattr(profile, "dit_quant", None) or "nvfp4")
+    )
+    is_ref = mode_name == "reference"
+    if quant == "fp8":
+        repo = fp8_repo or os.environ.get("H3_FP8_REPO", DEFAULT_FP8_REPO)
+        fname = (
+            "diffusion_models/minimax_h3_ref2va_pruned_fp8_scaled.safetensors"
+            if is_ref
+            else "diffusion_models/minimax_h3_fl2va_pruned_fp8_scaled.safetensors"
+        )
+        return repo, fname, "fp8"
+
+    repo = nvfp4_repo or os.environ.get("H3_NVFP4_REPO", DEFAULT_NVFP4_REPO)
+    fname = (
+        "minimax_h3_ref2va_pruned_nvfp4.safetensors"
+        if is_ref
+        else "minimax_h3_fl2va_pruned_nvfp4.safetensors"
+    )
+    return repo, fname, "nvfp4"
+
+
 def detect_hardware_profile(
     profile_override: str | None = None,
     *,
@@ -191,6 +253,7 @@ def detect_hardware_profile(
             host_ram_gib=ram,
             total_vram_gib=0.0,
             sm_capability=(0, 0),
+            dit_quant=resolve_dit_quant(0.0),
         )
 
     props_fn = torch.cuda.get_device_properties if device_props_fn is None else device_props_fn
@@ -301,6 +364,7 @@ def detect_hardware_profile(
     devices = tuple(torch.device(f"cuda:{i}") for i in range(spec["num_gpus"]))
     active_vram = sum(parsed[i][1] for i in range(spec["num_gpus"]))
     use_native_nvfp4 = bool(sm0 >= (10, 0) and cuda_major >= 13 and probe(sm0, cuda_major))
+    dit_quant = resolve_dit_quant(vram0)
 
     return HardwareProfile(
         name=name,
@@ -320,6 +384,7 @@ def detect_hardware_profile(
         host_ram_gib=ram,
         total_vram_gib=active_vram if active_vram > 0 else total_vram,
         sm_capability=sm0,
+        dit_quant=dit_quant,
     )
 
 
@@ -327,7 +392,11 @@ def format_profile_summary(profile: HardwareProfile) -> str:
     """Return a concise human-readable hardware summary for `/status` and logs."""
     devs = ", ".join(str(d) for d in profile.devices)
     dtype_name = str(profile.compute_dtype).removeprefix("torch.")
-    nvfp4_mode = "native-W4A4" if profile.use_native_nvfp4 else f"portable-{dtype_name}"
+    dit_quant = getattr(profile, "dit_quant", "nvfp4")
+    if dit_quant == "fp8":
+        quant_mode = f"Q8/fp8-scaled ({dtype_name})"
+    else:
+        quant_mode = "Q4/native-W4A4" if profile.use_native_nvfp4 else f"Q4/portable-{dtype_name}"
     split_parts = []
     if profile.dit_split_block is not None:
         split_parts.append(f"dit@{profile.dit_split_block}")
@@ -336,7 +405,7 @@ def format_profile_summary(profile: HardwareProfile) -> str:
     split_info = f" · split {'/'.join(split_parts)}" if split_parts else ""
     residency = "evict" if profile.evict_on_phase_exit else ("gpu-resident" if profile.keep_conditioner_resident else "cpu-swap")
     return (
-        f"profile `{profile.name}` ({devs}) · {nvfp4_mode} · "
+        f"profile `{profile.name}` ({devs}) · {quant_mode} · "
         f"attn `{profile.attention_backend}` · {residency}{split_info}"
     )
 

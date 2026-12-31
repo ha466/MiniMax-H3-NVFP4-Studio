@@ -417,6 +417,7 @@ class H3Linear(nn.Module):
         self.upcast_fp32 = bool(upcast_fp32)
         self.full_precision_matrix_mult = False
         self.scale_unswizzled = True
+        self.quant_format = "dense"
 
         self.register_buffer("qweight", None, persistent=True)
         self.register_buffer("weight_scale", None, persistent=True)
@@ -506,12 +507,20 @@ class H3Linear(nn.Module):
         self.upcast_fp32 = fp32
 
         cq_key = f"{prefix}.comfy_quant"
+        quant_cfg: dict[str, Any] = {}
         if cq_key in keys:
             raw_cq = handle.get_tensor(cq_key)
-            cfg = json.loads(bytes(raw_cq.tolist()).decode("utf-8"))
-            self.full_precision_matrix_mult = bool(cfg.get("full_precision_matrix_mult", False))
+            quant_cfg = json.loads(bytes(raw_cq.tolist()).decode("utf-8"))
+            self.full_precision_matrix_mult = bool(quant_cfg.get("full_precision_matrix_mult", False))
         else:
             self.full_precision_matrix_mult = False
+        quant_fmt = str(quant_cfg.get("format", "")).lower()
+
+        if quant_cfg.get("convrot") or "int8" in quant_fmt:
+            raise ValueError(
+                f"Unsupported ConvRot/INT8 checkpoint layer '{prefix}' ({quant_fmt or 'int8'}). "
+                "Use `pruned_fp8_scaled` (8-bit FP8) or `pruned_nvfp4` (4-bit NVFP4)."
+            )
 
         pqs_key = f"{prefix}.pre_quant_scale"
         if pqs_key in keys:
@@ -527,15 +536,31 @@ class H3Linear(nn.Module):
             self.bias = None
 
         ws_key = f"{prefix}.weight_scale"
+        ws2_key = f"{prefix}.weight_scale_2"
         if ws_key in keys:
             qw = handle.get_tensor(f"{prefix}.weight").to(device=dev)
             ws = handle.get_tensor(ws_key).to(device=dev)
-            ws2 = handle.get_tensor(f"{prefix}.weight_scale_2").to(device=dev, dtype=torch.float32)
+            is_fp8 = quant_fmt == "float8_e4m3fn" or (
+                ws2_key not in keys and str(qw.dtype).endswith("float8_e4m3fn")
+            )
+            if is_fp8:
+                self.out_features = int(qw.shape[0])
+                self.in_features = int(qw.shape[1])
+                self.weight = None
+                self.qweight = qw
+                self.weight_scale = ws.to(device=dev, dtype=torch.float32)
+                self.weight_scale_2 = None
+                self.scale_unswizzled = True
+                self.quant_format = "fp8"
+                return
+
+            ws2 = handle.get_tensor(ws2_key).to(device=dev, dtype=torch.float32)
             self.out_features = int(qw.shape[0])
             self.in_features = int(qw.shape[1]) * 2
             self.weight = None
             self.qweight = qw
             self.weight_scale_2 = ws2
+            self.quant_format = "nvfp4"
 
             allow_w4a4 = native and not (self.full_precision_matrix_mult and not _env_flag("H3_CONDITIONER_NATIVE_NVFP4"))
             if allow_w4a4:
@@ -554,6 +579,7 @@ class H3Linear(nn.Module):
         self.weight_scale = None
         self.weight_scale_2 = None
         self.weight = w.to(device=dev, dtype=w_dtype)
+        self.quant_format = "dense"
 
     def load(
         self,
@@ -619,15 +645,35 @@ class H3Linear(nn.Module):
             return out
 
         if self.qweight is not None:
-            allow_w4a4 = (
-                self.use_native_nvfp4
-                and hidden_states.is_cuda
-                and not (self.full_precision_matrix_mult and not _env_flag("H3_CONDITIONER_NATIVE_NVFP4"))
-            )
-            if allow_w4a4:
-                try:
-                    out = self._native_nvfp4_linear(hidden_states)
-                except (RuntimeError, TypeError):
+            if self.quant_format == "fp8":
+                scale = self.weight_scale.to(device=self.qweight.device, dtype=hidden_states.dtype)
+                w = self.qweight.to(dtype=hidden_states.dtype) * scale
+                b = self.bias.to(dtype=hidden_states.dtype) if self.bias is not None else None
+                out = F.linear(hidden_states, w, b)
+                del w
+            else:
+                allow_w4a4 = (
+                    self.use_native_nvfp4
+                    and hidden_states.is_cuda
+                    and not (self.full_precision_matrix_mult and not _env_flag("H3_CONDITIONER_NATIVE_NVFP4"))
+                )
+                if allow_w4a4:
+                    try:
+                        out = self._native_nvfp4_linear(hidden_states)
+                    except (RuntimeError, TypeError):
+                        w = dequantize_nvfp4_linear_weight(
+                            self.qweight,
+                            self.weight_scale,
+                            self.weight_scale_2,
+                            self.out_features,
+                            self.in_features,
+                            hidden_states.dtype,
+                            unswizzled=self.scale_unswizzled,
+                        )
+                        b = self.bias.to(dtype=hidden_states.dtype) if self.bias is not None else None
+                        out = F.linear(hidden_states, w, b)
+                        del w
+                else:
                     w = dequantize_nvfp4_linear_weight(
                         self.qweight,
                         self.weight_scale,
@@ -640,19 +686,6 @@ class H3Linear(nn.Module):
                     b = self.bias.to(dtype=hidden_states.dtype) if self.bias is not None else None
                     out = F.linear(hidden_states, w, b)
                     del w
-            else:
-                w = dequantize_nvfp4_linear_weight(
-                    self.qweight,
-                    self.weight_scale,
-                    self.weight_scale_2,
-                    self.out_features,
-                    self.in_features,
-                    hidden_states.dtype,
-                    unswizzled=self.scale_unswizzled,
-                )
-                b = self.bias.to(dtype=hidden_states.dtype) if self.bias is not None else None
-                out = F.linear(hidden_states, w, b)
-                del w
         elif self.weight is not None:
             x = hidden_states if hidden_states.dtype == self.weight.dtype else hidden_states.to(self.weight.dtype)
             b = self.bias if (self.bias is None or self.bias.dtype == self.weight.dtype) else self.bias.to(self.weight.dtype)

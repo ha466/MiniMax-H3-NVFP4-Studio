@@ -132,9 +132,11 @@ def status() -> str:
     if STAGE_MANAGER is not None and PROFILE is not None:
         import h3_runtime
 
+        dit_repo, _dit_file, dit_quant = h3_runtime.resolve_dit_source(PROFILE, "basic", nvfp4_repo=NVFP4_REPO)
+        quant_desc = f"Q8 FP8-scaled (`{dit_repo}`)" if dit_quant == "fp8" else f"Q4 NVFP4 (`{dit_repo}`)"
         cond_desc = "local Qwen3-VL NVFP4-AWQ" if CONDITIONER_MODE != "remote" else f"remote `{CONDITIONER_SPACE}`"
         return (
-            f"Ready · NVFP4 4-bit (`{NVFP4_REPO}`) · {h3_runtime.format_profile_summary(PROFILE)} · "
+            f"Ready · {quant_desc} · {h3_runtime.format_profile_summary(PROFILE)} · "
             f"{LORA_STATUS or 'no LoRA'} · loaded in {LOADED_IN:.0f}s · conditioner {cond_desc}"
         )
 
@@ -199,12 +201,9 @@ def _load_nvfp4_models(started: float) -> None:
     def _load_dit(mode_name: str, requested_lora: str | None = None):
         from h3_nvfp4 import load_nvfp4_transformer
 
-        filename = (
-            "minimax_h3_ref2va_pruned_nvfp4.safetensors"
-            if mode_name == "reference"
-            else "minimax_h3_fl2va_pruned_nvfp4.safetensors"
-        )
-        dit = load_nvfp4_transformer(NVFP4_REPO, profile, filename=filename)
+        dit_repo, filename, dit_quant = h3_runtime.resolve_dit_source(profile, mode_name, nvfp4_repo=NVFP4_REPO)
+        print(f"[quant] loading {mode_name} DiT as {dit_quant.upper()} from {dit_repo}/{filename}", flush=True)
+        dit = load_nvfp4_transformer(dit_repo, profile, filename=filename)
         if requested_lora is not None:
             h3_lora.apply_lora(dit, requested_lora=requested_lora)
         elif profile.keep_dit_resident:
@@ -239,18 +238,25 @@ def _load_nvfp4_models(started: float) -> None:
     lazy_mode = _is_truthy("H3_LAZY_LOAD")
     prefetch_enabled = os.environ.get("H3_PREFETCH", "1").strip().lower() not in ("0", "false", "no", "off")
     if prefetch_enabled and not lazy_mode:
-        files = [
-            "minimax_h3_fl2va_pruned_nvfp4.safetensors",
-            "vae/minimax_h3_video_vae_fp16.safetensors",
-            "vae/minimax_h3_audio_vae_fp32.safetensors",
+        dit_repo, dit_file, dit_quant = h3_runtime.resolve_dit_source(profile, "basic", nvfp4_repo=NVFP4_REPO)
+        print(
+            f"[quant] selected {dit_quant.upper()} DiT for {profile.total_vram_gib:.1f} GiB VRAM "
+            f"(H3_QUANT={os.environ.get('H3_QUANT', 'auto')})",
+            flush=True,
+        )
+        prefetch_targets = [
+            (dit_repo, dit_file),
+            (NVFP4_REPO, "vae/minimax_h3_video_vae_fp16.safetensors"),
+            (NVFP4_REPO, "vae/minimax_h3_audio_vae_fp32.safetensors"),
         ]
         if include_text_encoder:
-            files.append("text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors")
+            prefetch_targets.append((NVFP4_REPO, "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"))
         if _is_truthy("H3_PRELOAD_REF2VA"):
-            files.append("minimax_h3_ref2va_pruned_nvfp4.safetensors")
-        for fname in files:
-            print(f"[nvfp4] prefetching {NVFP4_REPO}/{fname} ...", flush=True)
-            h3_runtime.resolve_nvfp4_file(NVFP4_REPO, fname)
+            ref_repo, ref_file, _ = h3_runtime.resolve_dit_source(profile, "reference", nvfp4_repo=NVFP4_REPO)
+            prefetch_targets.append((ref_repo, ref_file))
+        for repo_id, fname in prefetch_targets:
+            print(f"[nvfp4] prefetching {repo_id}/{fname} ...", flush=True)
+            h3_runtime.resolve_nvfp4_file(repo_id, fname)
 
     lora_status = None
     if not lazy_mode and profile.keep_dit_resident:
@@ -1017,6 +1023,7 @@ def studio_config():
             "profile": profile.name,
             "devices": [str(d) for d in profile.devices],
             "dtype": str(profile.compute_dtype).removeprefix("torch."),
+            "dit_quant": getattr(profile, "dit_quant", "nvfp4"),
             "native_nvfp4": profile.use_native_nvfp4,
             "attention_backend": profile.attention_backend,
             "engine": globals().get("ENGINE", "nvfp4"),

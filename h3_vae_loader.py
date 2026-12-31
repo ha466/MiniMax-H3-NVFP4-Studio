@@ -189,7 +189,12 @@ def _should_stream_decode_to_cpu(
         return env_val
     if device.type != "cuda":
         return False
-    return profile is not None and profile.total_vram_gib <= 26.0
+    if profile is None:
+        return False
+    # Check per-GPU VRAM so dual-GPU cards (e.g. 2x T4 = 29 GiB total, 14.56 GiB each)
+    # still stream decoded video chunks directly to CPU RAM.
+    per_gpu_vram = profile.total_vram_gib / max(1, len(profile.devices))
+    return per_gpu_vram <= 26.0
 
 
 def _patch_video_vae_methods(vae: nn.Module, *, stream_to_cpu: bool) -> None:
