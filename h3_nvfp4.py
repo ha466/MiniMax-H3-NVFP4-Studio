@@ -1165,4 +1165,6 @@ def load_nvfp4_transformer(
         model.final_layer.video_out.load_from_safe_open(handle, "final_layer.video_out", dev1, compute_dtype, upcast_fp32=True, available_keys=keys)
         model.final_layer.audio_out.load_from_safe_open(handle, "final_layer.audio_out", dev1, compute_dtype, upcast_fp32=True, available_keys=keys)
 
+    model.requires_grad_(False)
+    model.eval()
     return model

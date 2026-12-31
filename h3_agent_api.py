@@ -73,7 +73,7 @@ _HOST_HEADER_RE = re.compile(r"^[A-Za-z0-9._\-\[\]:]+$")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _LOG_TAG_RE = re.compile(r"^\[([a-zA-Z0-9_.-]+)\]\s*(.*)$")
-_SECRET_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
+_SECRET_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
 _HF_TOKEN_RE = re.compile(r"\bhf_[A-Za-z0-9]{16,}\b")
 
 
@@ -99,7 +99,36 @@ def _infer_log_meta(message: str, default_level: str = "info", default_source: s
         body = match.group(2)
     level = default_level
     lowered = body.lower()
-    if level != "error" and any(tok in lowered for tok in ("traceback", "failed", "error:", "exception", "runtimeerror", "valueerror", "cuda out of memory")):
+    if default_source == "stderr" and any(
+        tok in lowered
+        for tok in (
+            "futurewarning:",
+            "userwarning:",
+            "warn_once(",
+            "deprecate(",
+        )
+    ):
+        level = "warn"
+    elif default_source == "stderr" and (
+        "%|" in body
+        or "it/s]" in lowered
+        or "s/it]" in lowered
+        or any(
+            tok in lowered
+            for tok in (
+                "modular diffusers is currently",
+                "component was not created using",
+                "modularpipeline.update_components:",
+                "downloading bytes:",
+                "reconstructing (",
+                "download complete:",
+                "reconstruction complete:",
+                "fetching ",
+            )
+        )
+    ):
+        level = "info"
+    elif level != "error" and any(tok in lowered for tok in ("traceback", "failed", "error:", "exception", "runtimeerror", "valueerror", "cuda out of memory")):
         level = "error"
     elif level == "info" and any(tok in lowered for tok in ("warn", "is unset", "open without auth", "disabled", "retry", "restarted", "cancelled", "fallback")):
         level = "warn"

@@ -500,32 +500,33 @@ class H3NVFP4Pipeline:
             pixel_mean = getattr(active_pipe, "pixel_mean", (0.485, 0.456, 0.406))
             pixel_std = getattr(active_pipe, "pixel_std", (0.229, 0.224, 0.225))
             video_processor = getattr(active_pipe, "video_processor", None)
-            videos = decode_video_latents(
-                video_vae,
-                latents,
-                pixel_mean=pixel_mean,
-                pixel_std=pixel_std,
-                video_processor=video_processor,
-                output_type=output_type,
-                device=v_dev,
-            )
+            with torch.no_grad():
+                videos = decode_video_latents(
+                    video_vae,
+                    latents,
+                    pixel_mean=pixel_mean,
+                    pixel_std=pixel_std,
+                    video_processor=video_processor,
+                    output_type=output_type,
+                    device=v_dev,
+                )
 
-            if low_vram and v_dev.type == "cuda":
-                if hasattr(video_vae, "to"):
-                    video_vae.to("cpu")
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                if hasattr(audio_vae, "to"):
-                    audio_vae.to(a_dev_target)
+                if low_vram and v_dev.type == "cuda":
+                    if hasattr(video_vae, "to"):
+                        video_vae.to("cpu")
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    if hasattr(audio_vae, "to"):
+                        audio_vae.to(a_dev_target)
 
-            a_dev = _module_device(audio_vae, fallback=audio_latents.device)
-            a_cfg = getattr(audio_vae, "config", None)
-            a_mean = torch.as_tensor(a_cfg.latents_mean, device=a_dev, dtype=torch.float32).view(1, -1, 1)
-            a_std = torch.as_tensor(a_cfg.latents_std, device=a_dev, dtype=torch.float32).view(1, -1, 1)
-            a_lat = audio_latents.to(device=a_dev, dtype=torch.float32) * a_std + a_mean
-            with torch.autocast(device_type=a_dev.type, enabled=False):
-                decoded_audio = audio_vae.decode(a_lat, return_dict=False)[0]
-            audio = decoded_audio.float().permute(1, 0, 2).cpu()
+                a_dev = _module_device(audio_vae, fallback=audio_latents.device)
+                a_cfg = getattr(audio_vae, "config", None)
+                a_mean = torch.as_tensor(a_cfg.latents_mean, device=a_dev, dtype=torch.float32).view(1, -1, 1)
+                a_std = torch.as_tensor(a_cfg.latents_std, device=a_dev, dtype=torch.float32).view(1, -1, 1)
+                a_lat = audio_latents.to(device=a_dev, dtype=torch.float32) * a_std + a_mean
+                with torch.autocast(device_type=a_dev.type, enabled=False):
+                    decoded_audio = audio_vae.decode(a_lat, return_dict=False)[0]
+                audio = decoded_audio.float().permute(1, 0, 2).cpu()
             sampling_rate = int(getattr(a_cfg, "sampling_rate", getattr(active_pipe, "audio_sampling_rate", 32000)))
             return videos, audio, sampling_rate
         finally:
@@ -684,7 +685,7 @@ class H3NVFP4Pipeline:
             hook_handles = _install_dit_step_hooks(dit, steps, resolved_lora)
             d_state = None
             try:
-                with _resolve_sampling_ctx(sampling_ctx, denoise_pipe, generator):
+                with torch.no_grad(), _resolve_sampling_ctx(sampling_ctx, denoise_pipe, generator):
                     d_state = denoise_pipe(**denoise_kwargs)
                 latents = d_state.get("latents").detach().cpu()
                 audio_latents = d_state.get("audio_latents").detach().cpu()

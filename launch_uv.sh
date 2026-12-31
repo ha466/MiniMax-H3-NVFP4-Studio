@@ -88,4 +88,6 @@ if [[ "$WILL_SHARE" == "1" && "$AUTO_KEY" == "1" && -z "${H3_API_KEY:-}" ]]; the
   echo "[auth]   Authorization: Bearer ${H3_API_KEY}"
 fi
 
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+
 exec "$PYTHON_BIN" colab_kaggle_launch.py "${FORWARD_ARGS[@]}"

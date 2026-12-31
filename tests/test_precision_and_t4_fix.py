@@ -270,6 +270,7 @@ def test_decode_outputs_parks_unused_modules_on_low_vram(monkeypatch):
         cuda=types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None),
         as_tensor=lambda val, device=None, dtype=None: torch.as_tensor(val, dtype=dtype),
         autocast=lambda **kw: nullcontext(),
+        no_grad=lambda: nullcontext(),
     )
     ns = {
         "torch": fake_torch,
@@ -311,3 +312,33 @@ def test_decode_outputs_parks_unused_modules_on_low_vram(monkeypatch):
     assert "denoise_pipe = None" in run_src
     assert "dit = None" in run_src
     assert run_src.index("dit = None") < run_src.index("self.manager.release_dit()")
+
+
+def test_decode_video_runs_under_no_grad_and_logs_stderr_levels():
+    from h3_vae_loader import decode_video_with_device_safety
+    import h3_agent_api as api
+
+    seen_grad = []
+
+    class _GradProbeVae:
+        config = types.SimpleNamespace(latents_mean=[0.0], latents_std=[1.0])
+
+        def decode(self, z, return_dict=False):
+            seen_grad.append(torch.is_grad_enabled())
+            return (torch.zeros(1, 3, 1, 2, 2),)
+
+    out = decode_video_with_device_safety(_GradProbeVae(), torch.zeros(1, 1, 1, 2, 2), device="cpu")
+    assert seen_grad == [False]
+    assert out.requires_grad is False
+
+    buf = api.LogBuffer(max_lines=50)
+    e_auth = buf.add("[auth] Bearer auth enabled for /mcp and /v1/* via H3_API_KEY", source="auth")
+    assert "Bearer auth" in e_auth["message"]
+    e_tok = buf.add("[auth] Authorization: Bearer AbCdEfGhIjKlMnOpQr123", source="auth")
+    assert "AbCdEfGhIjKlMnOpQr123" not in e_tok["message"]
+    e_warn = buf.add("FutureWarning: deprecated", level="error", source="stderr")
+    assert e_warn["level"] == "warn"
+    e_tqdm = buf.add("100%|██████████| 5/5 [00:21<00:00,  4.22s/it]", level="error", source="stderr")
+    assert e_tqdm["level"] == "info"
+    e_oom = buf.add("torch.OutOfMemoryError: CUDA out of memory.", level="error", source="stderr")
+    assert e_oom["level"] == "error"

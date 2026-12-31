@@ -400,6 +400,7 @@ def load_video_vae_fp16(
         vae,
         stream_to_cpu=_should_stream_decode_to_cpu(dev, profile, stream_to_cpu),
     )
+    vae.requires_grad_(False)
     vae.eval()
     return vae
 
@@ -481,6 +482,7 @@ def load_audio_vae_fp32(
             parent, _, attr = name.rpartition(".")
             owner = audio_vae.get_submodule(parent) if parent else audio_vae
             owner.register_buffer(attr, buf.to(device=dev, dtype=torch.float32 if buf.is_floating_point() else buf.dtype))
+    audio_vae.requires_grad_(False)
     audio_vae.eval()
     return audio_vae
 
@@ -493,19 +495,20 @@ def decode_video_with_device_safety(
     pixel_std: tuple[float, ...] | torch.Tensor = (0.229, 0.224, 0.225),
     device: torch.device | str | None = None,
 ) -> torch.Tensor:
-    """Denormalize latents, decode safely on `device`, and revert ImageNet scaling on `video.device`."""
+    """Denormalize latents, decode safely on `device` without autograd, and revert ImageNet scaling on `video.device`."""
     target_dev = torch.device(device) if device is not None else latents.device
-    latents_mean = torch.as_tensor(vae.config.latents_mean, device=target_dev, dtype=torch.float32).view(1, -1, 1, 1, 1)
-    latents_std = torch.as_tensor(vae.config.latents_std, device=target_dev, dtype=torch.float32).view(1, -1, 1, 1, 1)
-    z = latents.to(device=target_dev, dtype=torch.float32) * latents_std + latents_mean
+    with torch.no_grad():
+        latents_mean = torch.as_tensor(vae.config.latents_mean, device=target_dev, dtype=torch.float32).view(1, -1, 1, 1, 1)
+        latents_std = torch.as_tensor(vae.config.latents_std, device=target_dev, dtype=torch.float32).view(1, -1, 1, 1, 1)
+        z = latents.to(device=target_dev, dtype=torch.float32) * latents_std + latents_mean
 
-    with torch.autocast(device_type=target_dev.type, dtype=torch.float16, enabled=target_dev.type == "cuda"):
-        video = vae.decode(z, return_dict=False)[0]
+        with torch.autocast(device_type=target_dev.type, dtype=torch.float16, enabled=target_dev.type == "cuda"):
+            video = vae.decode(z, return_dict=False)[0]
 
-    out_dev = video.device
-    p_mean = torch.as_tensor(pixel_mean, device=out_dev, dtype=torch.float32).view(1, -1, 1, 1, 1)
-    p_std = torch.as_tensor(pixel_std, device=out_dev, dtype=torch.float32).view(1, -1, 1, 1, 1)
-    return (video.float() * p_std + p_mean).clamp(0.0, 1.0)
+        out_dev = video.device
+        p_mean = torch.as_tensor(pixel_mean, device=out_dev, dtype=torch.float32).view(1, -1, 1, 1, 1)
+        p_std = torch.as_tensor(pixel_std, device=out_dev, dtype=torch.float32).view(1, -1, 1, 1, 1)
+        return (video.float() * p_std + p_mean).clamp(0.0, 1.0)
 
 
 def decode_video_latents(

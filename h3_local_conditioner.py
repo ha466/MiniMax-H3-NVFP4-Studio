@@ -517,5 +517,5 @@ def load_local_conditioner(
         split_layer=resolved_split,
         tokenizer=tokenizer,
         processor=processor,
-    ).eval()
+    ).requires_grad_(False).eval()
     return conditioner, tokenizer, processor
