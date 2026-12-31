@@ -1,15 +1,4 @@
----
-title: MiniMax H3 NVFP4 Studio
-emoji: 🎬
-colorFrom: purple
-colorTo: indigo
-sdk: gradio
-sdk_version: 6.20.0
-app_file: app.py
-pinned: true
-short_description: 4-bit NVFP4 MiniMax-H3 multi-GPU video + audio studio
-suggested_hardware: zero-a10g
----
+
 
 # MiniMax-H3 NVFP4 Studio
 
