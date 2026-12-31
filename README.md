@@ -17,6 +17,19 @@ suggested_hardware: zero-a10g
 
 Replaces the unquantized 77.3 GB BF16 DiT + 66.7 GB Qwen3-VL stack from `MiniMaxAI/MiniMax-H3` with the **34.03 GB** compact 4-bit FL2VA stack (**46.56 GB** with lazy Ref2VA), while fetching only lightweight JSON/tokenizer/processor configs (`<15 MB`) from `MiniMaxAI/MiniMax-H3`.
 
+## Screenshots
+
+> Captured with Obscura against a dummy preview backend (no model weights loaded).
+
+### Studio Ready (Basic / Keyframes)
+![MiniMax-H3 Studio Ready](docs/screenshots/studio-desktop.png)
+
+### Mixed References Mode
+![MiniMax-H3 Studio Mixed References](docs/screenshots/studio-reference-lora.png)
+
+### Active Generation, Shot Settings & Real-Time Live Logs
+![MiniMax-H3 Studio Live Logs](docs/screenshots/studio-generating-logs.png)
+
 ## Checkpoint Stack (`lilcheaty/MiniMax-H3-NVFP4`)
 
 | Component | File | Disk Size | Precision & Notes |

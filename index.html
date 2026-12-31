@@ -357,6 +357,9 @@
         gap: 6px;
         text-decoration: none;
         font-size: 12px;
+        line-height: 1.2;
+        white-space: nowrap;
+        flex-shrink: 0;
       }
       .btn:hover:not(:disabled) {
         border-color: #697963;
@@ -606,7 +609,12 @@
       }
       summary .chev {
         color: var(--muted);
-        font-size: 11px;
+        width: 14px;
+        height: 14px;
+        flex: none;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
         transition: transform 0.18s ease;
       }
       details[open] > summary .chev {
@@ -658,18 +666,19 @@
         position: sticky;
         bottom: 16px;
         padding: 12px;
-        background: #1a211bf2;
+        background: #181e19;
         border: 1px solid #41513a;
         border-radius: 12px;
-        box-shadow: 0 8px 35px #0008;
-        z-index: 5;
-        backdrop-filter: blur(12px);
+        box-shadow: 0 10px 36px rgba(0, 0, 0, 0.65);
+        z-index: 20;
+        isolation: isolate;
       }
       .run-deck .actions {
         gap: 8px;
       }
       #run {
-        width: 100%;
+        flex: 1 1 auto;
+        min-width: 0;
         min-height: 44px;
         font-size: 14px;
       }
@@ -908,7 +917,7 @@
         border-radius: 9px;
         padding: 8px 10px;
         min-height: 150px;
-        max-height: 290px;
+        max-height: 300px;
         overflow: auto;
         font:
           11.5px/1.55 ui-monospace,
@@ -919,34 +928,40 @@
         font-variant-numeric: tabular-nums;
       }
       .log-line {
-        display: grid;
-        grid-template-columns: 62px 58px minmax(0, 1fr);
+        display: flex;
+        align-items: flex-start;
         gap: 8px;
-        padding: 2px 4px;
+        padding: 3px 4px;
         border-radius: 4px;
-        align-items: baseline;
+        width: 100%;
       }
       .log-line:hover {
         background: #171d1d;
       }
       .log-ts {
+        flex: 0 0 60px;
         color: #6d7d74;
         font-size: 10.5px;
+        line-height: 1.65;
         white-space: nowrap;
       }
       .log-src {
+        flex: 0 0 54px;
         color: #93a799;
         background: #182020;
         border: 1px solid #2a3434;
         border-radius: 4px;
-        padding: 0 4px;
+        padding: 1px 4px;
         font-size: 10px;
+        line-height: 1.35;
         text-align: center;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
       }
       .log-msg {
+        flex: 1 1 0;
+        min-width: 0;
         color: #c2d0c4;
         white-space: pre-wrap;
         overflow-wrap: anywhere;
@@ -1139,8 +1154,13 @@
           display: none;
         }
         .log-line {
-          grid-template-columns: 56px 50px minmax(0, 1fr);
           gap: 6px;
+        }
+        .log-ts {
+          flex-basis: 54px;
+        }
+        .log-src {
+          flex-basis: 46px;
         }
         .log-view {
           font-size: 11px;
@@ -1285,7 +1305,7 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
               <div id="basic-panel">
                 <div class="frames">
                   <div class="dropzone" id="dz-first">
-                    <span class="plus" aria-hidden="true">＋</span
+                    <span class="plus" aria-hidden="true">+</span
                     ><span>Add first frame</span
                     ><span class="hint" style="margin: 0"
                       >Drop or choose an image</span
@@ -1304,7 +1324,7 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
                     </button>
                   </div>
                   <div class="dropzone" id="dz-last">
-                    <span class="plus" aria-hidden="true">＋</span
+                    <span class="plus" aria-hidden="true">+</span
                     ><span>Add last frame</span
                     ><span class="hint" style="margin: 0"
                       >Drop or choose an image</span
@@ -1370,7 +1390,7 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
                   aria-labelledby="tab-images"
                 >
                   <div class="dropzone" id="dz-reference">
-                    <span class="plus" aria-hidden="true">＋</span
+                    <span class="plus" aria-hidden="true">+</span
                     ><span id="reference-upload-label"
                       >Add reference images</span
                     ><span
@@ -1433,7 +1453,7 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
                   <span class="tag" id="custom-count">0</span>
                 </h3>
                 <button class="btn small" type="button" id="add-lora" disabled>
-                  ＋ Add LoRA
+                  + Add LoRA
                 </button>
               </div>
               <p class="hint">
@@ -1453,7 +1473,7 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
             <details class="panel" open>
               <summary>
                 <span>Shot settings</span>
-                <span class="chev" aria-hidden="true">▾</span>
+                <span class="chev" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg></span>
               </summary>
               <div class="settings-body">
                 <div class="settings-grid">
@@ -1536,7 +1556,11 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
           <div class="monitor" id="monitor">
             <video id="video" controls playsinline hidden></video>
             <div class="placeholder" id="placeholder">
-              <div class="orb" aria-hidden="true">▷</div>
+              <div class="orb" aria-hidden="true">
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round">
+                  <polygon points="8,5 19,12 8,19" />
+                </svg>
+              </div>
               <h3>Your next scene starts here</h3>
               <p>
                 Start with a scene, a visual, or a sound. Your finished video
@@ -1604,7 +1628,7 @@ A red fox trotting through a snowy pine forest at dawn, snow crunching underfoot
               </span>
               <span class="logs-head-right">
                 <span class="tag" id="log-count">0 lines</span>
-                <span class="chev" aria-hidden="true">▾</span>
+                <span class="chev" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg></span>
               </span>
             </summary>
             <div class="logs-body">
